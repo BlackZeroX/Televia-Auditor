@@ -13,6 +13,11 @@ const STATE = {
   openAccordions: new Set(),
   activeTab: "trips",
   allExpanded: false,
+  filters: {
+    search: "",
+    vehicle: "",
+    claimStatus: ""
+  },
   syncing: false
 };
 
@@ -21,6 +26,7 @@ const PAGE_SIZE = 500;
 const DELAY_MS = 120;
 
 const RELATION_TYPES = [
+  { value: "referencia_valida", label: "Cruce válido / Referencia (no suma)", sign: 0, pill: "pill-cyan" },
   { value: "bonificacion", label: "Bonificación / Abono", sign: -1, pill: "pill-green" },
   { value: "cobro_reclamo", label: "Cobro por reclamo", sign: 1, pill: "pill-amber" },
   { value: "cobro_doble", label: "Cobro doble", sign: 1, pill: "pill-red" },
@@ -93,22 +99,63 @@ function getRelMeta(typeVal) {
   return RELATION_TYPES.find((r) => r.value === typeVal) || RELATION_TYPES[0];
 }
 
+function relSignPrefix(sign) {
+  if (sign < 0) return "-";
+  if (sign > 0) return "+";
+  return "";
+}
+
+function relSignColor(sign) {
+  if (sign < 0) return "var(--green)";
+  if (sign > 0) return "var(--amber)";
+  return "var(--cyan)";
+}
+
 function updateSelectedBadge() {
   setText("selectedBadge", `Seleccionados: ${STATE.selectedTrips.size}`);
 }
 
 // ======================================================
-// PERSISTENCIA DE AUDITORÍAS MANUALES
+// PERSISTENCIA TOTAL (AUDITORÍAS + SELECCIÓN + UI)
 // ======================================================
 async function saveAudits() {
   await chrome.storage.local.set({ televiaAudits: STATE.audits });
 }
 
-function getAuditFor(idViaje) {
+async function saveUiState() {
+  await chrome.storage.local.set({
+    televiaUiState: {
+      selectedTrips: Array.from(STATE.selectedTrips),
+      openAccordions: Array.from(STATE.openAccordions),
+      activeTab: STATE.activeTab,
+      allExpanded: STATE.allExpanded,
+      filters: { ...STATE.filters }
+    }
+  });
+}
+
+function ensureAuditEntry(idViaje) {
   if (!STATE.audits[idViaje]) {
-    return { expectedAmount: null, linkedIds: [] };
+    STATE.audits[idViaje] = { expectedAmount: null, linkedIds: [], profecoNotes: [] };
+  }
+  if (!Array.isArray(STATE.audits[idViaje].linkedIds)) {
+    STATE.audits[idViaje].linkedIds = [];
+  }
+  if (!Array.isArray(STATE.audits[idViaje].profecoNotes)) {
+    STATE.audits[idViaje].profecoNotes = [];
   }
   return STATE.audits[idViaje];
+}
+
+function getAuditFor(idViaje) {
+  if (!STATE.audits[idViaje]) {
+    return { expectedAmount: null, linkedIds: [], profecoNotes: [] };
+  }
+  return {
+    expectedAmount: STATE.audits[idViaje].expectedAmount ?? null,
+    linkedIds: Array.isArray(STATE.audits[idViaje].linkedIds) ? STATE.audits[idViaje].linkedIds : [],
+    profecoNotes: Array.isArray(STATE.audits[idViaje].profecoNotes) ? STATE.audits[idViaje].profecoNotes : []
+  };
 }
 
 function lookupRecordById(targetId) {
@@ -532,7 +579,6 @@ function correlateData() {
     tripMap.get(id).movimientos.push(m);
   }
 
-  // Índice por fecha/hora al minuto (DD/MM/YYYY HH:mm) para detectar recobros/duplicados/bonificaciones
   const minuteIndex = new Map();
   const addToMinuteIndex = (minKey, item) => {
     if (!minKey) return;
@@ -573,13 +619,13 @@ function correlateData() {
     }
 
     const audit = getAuditFor(trip.idViaje);
-    const linkedIds = Array.isArray(audit.linkedIds) ? audit.linkedIds : [];
+    const linkedIds = audit.linkedIds;
     for (const link of linkedIds) {
       const amt = Math.abs(parseMoney(link.amount));
       const rel = getRelMeta(link.type);
       if (rel.sign < 0) {
         bonificacion += amt;
-      } else {
+      } else if (rel.sign > 0) {
         cobroPorReclamo += amt;
       }
     }
@@ -598,6 +644,7 @@ function correlateData() {
       ? parseMoney(audit.expectedAmount)
       : null;
     trip.linkedIds = linkedIds;
+    trip.profecoNotes = audit.profecoNotes;
     trip.diferencia = trip.expectedAmount !== null ? (trip.neto - trip.expectedAmount) : null;
     trip._ts = parseMxDate(trip.fechaViaje);
     trip._minKey = getMinuteKey(trip.fechaViaje);
@@ -632,7 +679,6 @@ function correlateData() {
     });
   }
 
-  // Asignar coincidencias del mismo minuto que aún no estén vinculadas manualmente
   for (const trip of merged) {
     if (!trip._minKey) continue;
     const candidates = minuteIndex.get(trip._minKey) || [];
@@ -650,9 +696,9 @@ function correlateData() {
 }
 
 // ======================================================
-// GENERADOR DE REPORTE FORMAL PROFECO
+// GENERADOR DE REPORTE FORMAL PROFECO (CSP-SAFE)
 // ======================================================
-function generateProfecoReport(tripsList) {
+async function generateProfecoReport(tripsList) {
   if (!tripsList || tripsList.length === 0) {
     alert("Selecciona al menos un viaje o reclamo con las casillas para generar el reporte PROFECO.");
     return;
@@ -673,6 +719,10 @@ function generateProfecoReport(tripsList) {
     const folios = t.reclamos.map((c) => `#${c.idAclaracion || "N/D"}`).join(", ") || "Sin folio";
     const estatus = t.reclamos.map((c) => `${c.estado || ""}${c.dictamen ? " / " + c.dictamen : ""}`).join("; ") || "N/D";
     const est = t.estacionEntrada === t.estacionSalida ? t.estacionEntrada : `${t.estacionEntrada} -> ${t.estacionSalida}`;
+    const notesCell = t.profecoNotes && t.profecoNotes.length > 0
+      ? t.profecoNotes.map((n) => `<div style="margin-bottom:4px;">${n.title ? `<strong>${escapeHtml(n.title)}:</strong> ` : ""}${escapeHtml(n.text)}</div>`).join("")
+      : `<span class="muted">—</span>`;
+
     return `
       <tr>
         <td>${i + 1}</td>
@@ -688,6 +738,7 @@ function generateProfecoReport(tripsList) {
         <td class="num">${t.expectedAmount !== null ? formatMoney(t.expectedAmount) : "N/D"}</td>
         <td class="num bold">${t.diferencia !== null ? formatMoney(t.diferencia) : "N/D"}</td>
         <td>${escapeHtml(estatus)}</td>
+        <td style="white-space:pre-wrap;">${notesCell}</td>
       </tr>
     `;
   }).join("");
@@ -717,8 +768,21 @@ function generateProfecoReport(tripsList) {
         </div>
       `).join("");
 
+    const notesHtml = t.profecoNotes.length === 0 ? "" : `
+      <h4>Observaciones y Textos Adicionales del Consumidor</h4>
+      ${t.profecoNotes.map((n, nIdx) => `
+        <div class="note-box">
+          <div class="note-head">
+            <strong>${escapeHtml(n.title || `Observación #${nIdx + 1}`)}</strong>
+            ${n.createdAt ? `<span class="meta-line">${escapeHtml(n.createdAt)}</span>` : ""}
+          </div>
+          <div class="quote">${escapeHtml(n.text)}</div>
+        </div>
+      `).join("")}
+    `;
+
     const linksHtml = t.linkedIds.length === 0 ? "" : `
-      <h4>IDs Relacionados (Bonificaciones / Cobros Dobles, Triples o por Reclamo)</h4>
+      <h4>IDs Relacionados (Cruce Válido / Bonificaciones / Cobros Dobles, Triples o por Reclamo)</h4>
       <table>
         <thead>
           <tr><th>Tipo de Relación</th><th>ID Relacionado</th><th>Fecha</th><th class="num">Importe</th><th>Nota</th></tr>
@@ -731,7 +795,7 @@ function generateProfecoReport(tripsList) {
                 <td>${escapeHtml(rel.label)}</td>
                 <td class="mono">${escapeHtml(l.targetId)}</td>
                 <td class="mono">${escapeHtml(l.date || "N/D")}</td>
-                <td class="num">${rel.sign < 0 ? "-" : "+"}${formatMoney(l.amount)}</td>
+                <td class="num">${relSignPrefix(rel.sign)}${formatMoney(l.amount)}</td>
                 <td>${escapeHtml(l.note || "")}</td>
               </tr>
             `;
@@ -794,6 +858,7 @@ function generateProfecoReport(tripsList) {
           </tbody>
         </table>
         ${claimsHtml}
+        ${notesHtml}
         ${linksHtml}
         ${movsHtml}
       </section>
@@ -823,107 +888,53 @@ function generateProfecoReport(tripsList) {
     </section>
   `;
 
-  const reportHtml = `<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8" />
-  <title>Reporte de Reclamación PROFECO - TeleVía</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { font-family: Arial, Helvetica, sans-serif; color: #111; background: #fff; margin: 0; padding: 24px 32px; font-size: 12px; line-height: 1.45; }
-    .toolbar { display: flex; gap: 10px; margin-bottom: 18px; padding-bottom: 12px; border-bottom: 2px solid #111; }
-    .toolbar button { padding: 8px 14px; font-size: 12px; cursor: pointer; border: 1px solid #111; background: #111; color: #fff; border-radius: 4px; }
-    .toolbar button.sec { background: #fff; color: #111; }
-    h1 { margin: 0 0 6px; font-size: 18px; text-transform: uppercase; }
-    h2 { margin: 22px 0 10px; font-size: 14px; border-bottom: 1px solid #999; padding-bottom: 4px; text-transform: uppercase; }
-    h3 { margin: 0 0 8px; font-size: 13px; background: #f2f4f7; padding: 6px 10px; border-left: 4px solid #111; }
-    h4 { margin: 12px 0 6px; font-size: 12px; color: #333; }
-    .header-meta { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; background: #f9fafb; border: 1px solid #ccc; padding: 10px 12px; margin-bottom: 14px; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 16px; }
-    .kpi-box { border: 1px solid #bbb; padding: 8px; text-align: center; }
-    .kpi-box small { display: block; color: #555; font-size: 10px; text-transform: uppercase; }
-    .kpi-box strong { font-size: 14px; font-family: Consolas, monospace; }
-    .kpi-box.alert { border: 2px solid #b91c1c; background: #fef2f2; }
-    .kpi-box.alert strong { color: #b91c1c; }
-    table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 11px; }
-    th, td { border: 1px solid #ccc; padding: 5px 6px; text-align: left; vertical-align: top; }
-    th { background: #eee; font-weight: bold; }
-    .mono { font-family: Consolas, monospace; }
-    .num { text-align: right; font-family: Consolas, monospace; white-space: nowrap; }
-    .bold { font-weight: bold; }
-    .trip-section { page-break-inside: avoid; border: 1px solid #bbb; padding: 12px; margin-bottom: 16px; }
-    .grid-info { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 10px; font-size: 11px; }
-    .claim-box { border: 1px solid #aaa; background: #fafafa; padding: 8px 10px; margin: 8px 0; }
-    .claim-head { display: flex; justify-content: space-between; margin-bottom: 4px; }
-    .meta-line { font-size: 11px; color: #444; margin-bottom: 6px; }
-    .text-block { margin-top: 6px; }
-    .text-block .label { font-weight: bold; font-size: 11px; margin-bottom: 2px; }
-    .quote { background: #fff; border: 1px solid #ddd; padding: 6px 8px; white-space: pre-wrap; }
-    .muted { color: #666; font-style: italic; }
-    @media print {
-      .toolbar { display: none; }
-      body { padding: 0; }
+  const bodyHtml = `
+    <h1>Reporte Detallado de Reclamación ante PROFECO</h1>
+    <div class="header-meta">
+      <div><strong>Proveedor:</strong> TeleVía (Operadora de Vías / CONMEX)</div>
+      <div><strong>Cuenta TeleVía:</strong> ${escapeHtml(cuentas)}</div>
+      <div><strong>Tag(s):</strong> ${escapeHtml(tags)}</div>
+      <div><strong>Fecha de emisión:</strong> ${escapeHtml(nowStr)}</div>
+      <div><strong>Viajes incluidos:</strong> ${tripsList.length}</div>
+      <div><strong>Total reclamos incluidos:</strong> ${tripsList.reduce((s, t) => s + t.reclamos.length, 0)}</div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-box"><small>Cobrado Inicial</small><strong>${formatMoney(totCobrado)}</strong></div>
+      <div class="kpi-box"><small>Bonificaciones</small><strong>${formatMoney(totBonif)}</strong></div>
+      <div class="kpi-box"><small>Cobros Extra</small><strong>${formatMoney(totExtra)}</strong></div>
+      <div class="kpi-box"><small>Neto Pagado</small><strong>${formatMoney(totNeto)}</strong></div>
+      <div class="kpi-box"><small>Debió Cobrar</small><strong>${formatMoney(totDebio)}</strong></div>
+      <div class="kpi-box alert"><small>Monto a Recuperar</small><strong>${formatMoney(totRecuperar)}</strong></div>
+    </div>
+
+    <h2>1. Resumen Consolidado de Viajes Reclamados</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>ID Viaje</th><th>No. Reclamo</th><th>Fecha Viaje</th><th>Estación</th><th>Vehículo</th>
+          <th class="num">Cobrado</th><th class="num">Bonif.</th><th class="num">Extra</th>
+          <th class="num">Neto</th><th class="num">Debió Cobrar</th><th class="num">Diferencia</th>
+          <th>Estatus</th><th>Notas / Observaciones</th>
+        </tr>
+      </thead>
+      <tbody>${summaryRows}</tbody>
+    </table>
+
+    <h2>2. Expediente Detallado por Viaje y Reclamo</h2>
+    ${detailBlocks}
+
+    ${eventsHtml}
+  `;
+
+  await chrome.storage.local.set({
+    televiaProfecoReport: {
+      bodyHtml,
+      filename: `reporte_profeco_televia_${isoDate(new Date())}.html`
     }
-  </style>
-</head>
-<body>
-  <div class="toolbar">
-    <button onclick="window.print()">Imprimir / Guardar como PDF</button>
-    <button class="sec" onclick="downloadSelf()">Descargar Archivo HTML</button>
-  </div>
+  });
 
-  <h1>Reporte Detallado de Reclamación ante PROFECO</h1>
-  <div class="header-meta">
-    <div><strong>Proveedor:</strong> TeleVía (Operadora de Vías / CONMEX)</div>
-    <div><strong>Cuenta TeleVía:</strong> ${escapeHtml(cuentas)}</div>
-    <div><strong>Tag(s):</strong> ${escapeHtml(tags)}</div>
-    <div><strong>Fecha de emisión:</strong> ${escapeHtml(nowStr)}</div>
-    <div><strong>Viajes incluidos:</strong> ${tripsList.length}</div>
-    <div><strong>Total reclamos incluidos:</strong> ${tripsList.reduce((s, t) => s + t.reclamos.length, 0)}</div>
-  </div>
-
-  <div class="kpi-grid">
-    <div class="kpi-box"><small>Cobrado Inicial</small><strong>${formatMoney(totCobrado)}</strong></div>
-    <div class="kpi-box"><small>Bonificaciones</small><strong>${formatMoney(totBonif)}</strong></div>
-    <div class="kpi-box"><small>Cobros Extra</small><strong>${formatMoney(totExtra)}</strong></div>
-    <div class="kpi-box"><small>Neto Pagado</small><strong>${formatMoney(totNeto)}</strong></div>
-    <div class="kpi-box"><small>Debió Cobrar</small><strong>${formatMoney(totDebio)}</strong></div>
-    <div class="kpi-box alert"><small>Monto a Recuperar</small><strong>${formatMoney(totRecuperar)}</strong></div>
-  </div>
-
-  <h2>1. Resumen Consolidado de Viajes Reclamados</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>#</th><th>ID Viaje</th><th>No. Reclamo</th><th>Fecha Viaje</th><th>Estación</th><th>Vehículo</th>
-        <th class="num">Cobrado</th><th class="num">Bonif.</th><th class="num">Extra</th>
-        <th class="num">Neto</th><th class="num">Debió Cobrar</th><th class="num">Diferencia</th><th>Estatus</th>
-      </tr>
-    </thead>
-    <tbody>${summaryRows}</tbody>
-  </table>
-
-  <h2>2. Expediente Detallado por Viaje y Reclamo</h2>
-  ${detailBlocks}
-
-  ${eventsHtml}
-
-  <script>
-    function downloadSelf() {
-      const blob = new Blob([document.documentElement.outerHTML], { type: "text/html;charset=utf-8" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "reporte_profeco_televia_${isoDate(new Date())}.html";
-      a.click();
-      URL.revokeObjectURL(a.href);
-    }
-  </script>
-</body>
-</html>`;
-
-  const blob = new Blob([reportHtml], { type: "text/html;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  window.open(url, "_blank");
+  await chrome.tabs.create({ url: chrome.runtime.getURL("report.html") });
 }
 
 // ======================================================
@@ -944,19 +955,30 @@ function populateFilterOptions() {
 
   statSel.innerHTML = `<option value="">Todos los estatus de reclamo</option>` +
     statuses.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
+
+  if (STATE.filters.vehicle && vehicles.includes(STATE.filters.vehicle)) {
+    vehSel.value = STATE.filters.vehicle;
+  }
+  if (STATE.filters.claimStatus && statuses.includes(STATE.filters.claimStatus)) {
+    statSel.value = STATE.filters.claimStatus;
+  }
 }
 
 function getFilteredTrips(onlyWithClaims = false) {
-  const searchEl = document.getElementById("searchInput");
-  const vehEl = document.getElementById("filterVehicle");
-  const stEl = document.getElementById("filterClaimStatus");
-
-  const q = searchEl ? searchEl.value.trim().toLowerCase() : "";
-  const veh = vehEl ? vehEl.value : "";
-  const st = stEl ? stEl.value : "";
+  const q = (STATE.filters.search || "").trim().toLowerCase();
+  const veh = STATE.filters.vehicle || "";
+  const st = STATE.filters.claimStatus || "";
 
   return STATE.mergedTrips.filter((t) => {
-    if (onlyWithClaims && t.reclamos.length === 0 && t.linkedIds.length === 0 && t.expectedAmount === null) return false;
+    if (
+      onlyWithClaims &&
+      t.reclamos.length === 0 &&
+      t.linkedIds.length === 0 &&
+      t.profecoNotes.length === 0 &&
+      t.expectedAmount === null
+    ) {
+      return false;
+    }
     if (veh && t.tipoVehiculo !== veh) return false;
     if (st) {
       const matchSt = t.reclamos.some((c) => `${c.estado || ""}${c.dictamen ? " / " + c.dictamen : ""}`.trim() === st);
@@ -966,6 +988,7 @@ function getFilteredTrips(onlyWithClaims = false) {
       const hay = [
         t.idViaje, t.tag, t.fechaViaje, t.tipoVehiculo, t.estacionEntrada, t.estacionSalida,
         ...t.linkedIds.map((l) => `${l.targetId} ${l.type} ${l.note || ""}`),
+        ...t.profecoNotes.map((n) => `${n.title || ""} ${n.text || ""}`),
         ...t.reclamos.map((c) => `${c.idAclaracion} ${c.estado} ${c.dictamen} ${c.textoAclaracion} ${c.textoRespuesta}`)
       ].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
@@ -981,7 +1004,9 @@ function updateKPIs() {
   const totalClaimCharges = trips.reduce((s, t) => s + t.cobroPorReclamo, 0);
   const totalNet = trips.reduce((s, t) => s + t.neto, 0);
   const totalPendingDiff = trips.reduce((s, t) => s + (t.diferencia !== null && t.diferencia > 0 ? t.diferencia : 0), 0);
-  const withClaims = trips.filter((t) => t.reclamos.length > 0 || t.linkedIds.length > 0 || t.expectedAmount !== null).length;
+  const withClaims = trips.filter(
+    (t) => t.reclamos.length > 0 || t.linkedIds.length > 0 || t.profecoNotes.length > 0 || t.expectedAmount !== null
+  ).length;
 
   setText("kpiTrips", trips.length.toLocaleString("es-MX"));
   setText("kpiCharged", formatMoney(totalCharged));
@@ -1061,6 +1086,7 @@ function renderTripsTable(onlyWithClaims) {
               <td class="mono">
                 ${escapeHtml(t.idViaje)}
                 ${t.linkedIds.length ? ` <span class="pill pill-cyan">+${t.linkedIds.length}</span>` : ""}
+                ${t.profecoNotes.length ? ` <span class="pill pill-green" title="Textos asociados para PROFECO">📝 ${t.profecoNotes.length}</span>` : ""}
                 ${t.minuteMatches.length ? ` <span class="pill pill-amber" title="Coincidencias detectadas en el mismo minuto">⏱ +${t.minuteMatches.length}</span>` : ""}
               </td>
               <td class="mono">${escapeHtml(t.fechaViaje)}</td>
@@ -1143,7 +1169,7 @@ function renderTripsTable(onlyWithClaims) {
                               <div class="linked-item-info">
                                 <span class="pill ${rel.pill}">${escapeHtml(rel.label)}</span>
                                 <strong>ID: ${escapeHtml(l.targetId)}</strong>
-                                <span style="color:${rel.sign < 0 ? "var(--green)" : "var(--amber)"}">${rel.sign < 0 ? "-" : "+"}${formatMoney(l.amount)}</span>
+                                <span style="color:${relSignColor(rel.sign)}">${relSignPrefix(rel.sign)}${formatMoney(l.amount)}</span>
                                 ${l.date ? `<span style="color:var(--muted)">(${escapeHtml(l.date)})</span>` : ""}
                                 ${l.note ? `<span style="color:var(--muted)">— ${escapeHtml(l.note)}</span>` : ""}
                               </div>
@@ -1153,6 +1179,29 @@ function renderTripsTable(onlyWithClaims) {
                         }).join("")}
                       </div>
                     ` : `<div style="color:var(--muted);font-size:11px;font-family:var(--mono);">Sin IDs relacionados manualmente.</div>`}
+
+                    <div class="notes-box">
+                      <h5>📝 Textos / Observaciones para el Reporte PROFECO</h5>
+                      <div class="audit-form-row">
+                        <input type="text" class="audit-input med js-note-title" placeholder="Título opcional (ej. Tarifa SICT)" style="flex:1;min-width:200px;" />
+                        <button type="button" class="btn primary sm js-add-note">+ Agregar texto</button>
+                      </div>
+                      <textarea class="audit-textarea js-note-text" placeholder="Escribe aquí el texto, argumento, folio de correo o aclaración adicional que quieras que aparezca en el reporte de PROFECO..."></textarea>
+
+                      ${t.profecoNotes.length > 0 ? `
+                        <div class="linked-list">
+                          ${t.profecoNotes.map((n, nIdx) => `
+                            <div class="note-item">
+                              <div class="note-item-head">
+                                <span><strong>${escapeHtml(n.title || `Observación #${nIdx + 1}`)}</strong> ${n.createdAt ? `· ${escapeHtml(n.createdAt)}` : ""}</span>
+                                <button type="button" class="btn danger js-remove-note" data-nidx="${nIdx}">Quitar</button>
+                              </div>
+                              <div class="note-item-body">${escapeHtml(n.text)}</div>
+                            </div>
+                          `).join("")}
+                        </div>
+                      ` : `<div style="color:var(--muted);font-size:11px;font-family:var(--mono);margin-top:6px;">Sin textos adicionales para PROFECO en este viaje.</div>`}
+                    </div>
                   </div>
 
                   <div class="claim-grid">
@@ -1229,6 +1278,7 @@ function renderTripsTable(onlyWithClaims) {
         c.checked = chkAll.checked;
       });
       updateSelectedBadge();
+      saveUiState();
     });
   }
 
@@ -1241,6 +1291,7 @@ function renderTripsTable(onlyWithClaims) {
       if (chk.checked) STATE.selectedTrips.add(id);
       else STATE.selectedTrips.delete(id);
       updateSelectedBadge();
+      saveUiState();
     });
   });
 
@@ -1254,6 +1305,7 @@ function renderTripsTable(onlyWithClaims) {
       else STATE.openAccordions.delete(id);
       const arrow = tr.querySelector(".js-arrow");
       if (arrow) arrow.textContent = open ? "▼" : "▶";
+      saveUiState();
     });
   });
 
@@ -1269,12 +1321,14 @@ function renderTripsTable(onlyWithClaims) {
     const linkNoteInput = panel.querySelector(".js-link-note");
     const addLinkBtn = panel.querySelector(".js-add-link");
     const profecoSingleBtn = panel.querySelector(".js-profeco-single");
+    const noteTitleInput = panel.querySelector(".js-note-title");
+    const noteTextInput = panel.querySelector(".js-note-text");
+    const addNoteBtn = panel.querySelector(".js-add-note");
 
     profecoSingleBtn.addEventListener("click", () => {
       if (tripObj) generateProfecoReport([tripObj]);
     });
 
-    // Vincular en 1 clic desde coincidencias por fecha/hora (minuto)
     panel.querySelectorAll(".js-link-match").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const midx = Number(btn.getAttribute("data-midx"));
@@ -1283,8 +1337,8 @@ function renderTripsTable(onlyWithClaims) {
         const typeSel = panel.querySelector(`.js-match-type[data-midx="${midx}"]`);
         const relType = typeSel ? typeSel.value : "cobro_reclamo";
 
-        if (!STATE.audits[tripId]) STATE.audits[tripId] = { expectedAmount: null, linkedIds: [] };
-        STATE.audits[tripId].linkedIds.push({
+        const entry = ensureAuditEntry(tripId);
+        entry.linkedIds.push({
           targetId: match.targetId,
           type: relType,
           amount: match.amount,
@@ -1292,7 +1346,7 @@ function renderTripsTable(onlyWithClaims) {
           note: `Coincidencia mismo minuto: ${match.desc}`
         });
         STATE.openAccordions.add(tripId);
-        await saveAudits();
+        await Promise.all([saveAudits(), saveUiState()]);
         correlateData();
         renderAll();
       });
@@ -1308,10 +1362,10 @@ function renderTripsTable(onlyWithClaims) {
 
     saveExpectedBtn.addEventListener("click", async () => {
       const val = expectedInput.value.trim();
-      if (!STATE.audits[tripId]) STATE.audits[tripId] = { expectedAmount: null, linkedIds: [] };
-      STATE.audits[tripId].expectedAmount = val === "" ? null : parseMoney(val);
+      const entry = ensureAuditEntry(tripId);
+      entry.expectedAmount = val === "" ? null : parseMoney(val);
       STATE.openAccordions.add(tripId);
-      await saveAudits();
+      await Promise.all([saveAudits(), saveUiState()]);
       correlateData();
       renderAll();
     });
@@ -1323,6 +1377,7 @@ function renderTripsTable(onlyWithClaims) {
           await saveAudits();
         }
         STATE.openAccordions.add(tripId);
+        await saveUiState();
         correlateData();
         renderAll();
       });
@@ -1336,8 +1391,8 @@ function renderTripsTable(onlyWithClaims) {
         ? parseMoney(linkAmountInput.value)
         : (found ? found.amount : 0);
 
-      if (!STATE.audits[tripId]) STATE.audits[tripId] = { expectedAmount: null, linkedIds: [] };
-      STATE.audits[tripId].linkedIds.push({
+      const entry = ensureAuditEntry(tripId);
+      entry.linkedIds.push({
         targetId,
         type: linkTypeSel.value,
         amount,
@@ -1345,7 +1400,7 @@ function renderTripsTable(onlyWithClaims) {
         note: linkNoteInput.value.trim()
       });
       STATE.openAccordions.add(tripId);
-      await saveAudits();
+      await Promise.all([saveAudits(), saveUiState()]);
       correlateData();
       renderAll();
     });
@@ -1358,6 +1413,36 @@ function renderTripsTable(onlyWithClaims) {
           await saveAudits();
         }
         STATE.openAccordions.add(tripId);
+        await saveUiState();
+        correlateData();
+        renderAll();
+      });
+    });
+
+    addNoteBtn.addEventListener("click", async () => {
+      const text = noteTextInput.value.trim();
+      if (!text) return;
+      const entry = ensureAuditEntry(tripId);
+      entry.profecoNotes.push({
+        title: noteTitleInput.value.trim(),
+        text,
+        createdAt: new Date().toLocaleString("es-MX")
+      });
+      STATE.openAccordions.add(tripId);
+      await Promise.all([saveAudits(), saveUiState()]);
+      correlateData();
+      renderAll();
+    });
+
+    panel.querySelectorAll(".js-remove-note").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nidx = Number(btn.getAttribute("data-nidx"));
+        if (STATE.audits[tripId] && Array.isArray(STATE.audits[tripId].profecoNotes)) {
+          STATE.audits[tripId].profecoNotes.splice(nidx, 1);
+          await saveAudits();
+        }
+        STATE.openAccordions.add(tripId);
+        await saveUiState();
         correlateData();
         renderAll();
       });
@@ -1465,7 +1550,7 @@ function exportCsv() {
   const headers = [
     "ID Viaje", "Tag", "Fecha Viaje", "Tipo Vehiculo", "Estacion Entrada", "Estacion Salida",
     "Cobrado", "Bonificacion", "Cobro Extra / Reclamo", "Neto Pagado",
-    "Debio Cobrar", "Diferencia", "IDs Relacionados",
+    "Debio Cobrar", "Diferencia", "IDs Relacionados", "Observaciones PROFECO",
     "ID Aclaracion", "Status Reclamo", "Dictamen", "Texto Reclamo", "Respuesta Televia"
   ];
   const q = String.fromCharCode(34);
@@ -1477,13 +1562,16 @@ function exportCsv() {
     const relStr = t.linkedIds
       .map((l) => `${getRelMeta(l.type).label}: ${l.targetId} ($${parseMoney(l.amount).toFixed(2)})`)
       .join(" | ");
+    const notesStr = t.profecoNotes
+      .map((n) => `${n.title ? n.title + ": " : ""}${n.text}`)
+      .join(" | ");
 
     lines.push([
       t.idViaje, t.tag, t.fechaViaje, t.tipoVehiculo, t.estacionEntrada, t.estacionSalida,
       t.cobrado.toFixed(2), t.bonificacion.toFixed(2), t.cobroPorReclamo.toFixed(2), t.neto.toFixed(2),
       t.expectedAmount !== null ? t.expectedAmount.toFixed(2) : "",
       t.diferencia !== null ? t.diferencia.toFixed(2) : "",
-      relStr,
+      relStr, notesStr,
       c.idAclaracion || "", c.estado || "", c.dictamen || "", c.textoAclaracion || "", c.textoRespuesta || ""
     ].map(esc).join(","));
   }
@@ -1496,6 +1584,7 @@ function exportJson() {
     JSON.stringify({
       exportedAt: new Date().toISOString(),
       tags: STATE.tags,
+      selectedTrips: Array.from(STATE.selectedTrips),
       audits: STATE.audits,
       trips: STATE.mergedTrips,
       otherMovements: STATE.otherMovements,
@@ -1514,6 +1603,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const btnJson = document.getElementById("btnExportJson");
   const btnProfeco = document.getElementById("btnProfeco");
   const btnExpandAll = document.getElementById("btnExpandAll");
+  const searchEl = document.getElementById("searchInput");
+  const vehEl = document.getElementById("filterVehicle");
+  const statEl = document.getElementById("filterClaimStatus");
 
   if (btnSync) btnSync.addEventListener("click", syncAllData);
   if (btnCsv) btnCsv.addEventListener("click", exportCsv);
@@ -1531,6 +1623,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       STATE.allExpanded = !STATE.allExpanded;
       if (!STATE.allExpanded) STATE.openAccordions.clear();
       btnExpandAll.textContent = STATE.allExpanded ? "Colapsar Acordeones" : "Expandir Acordeones";
+      saveUiState();
       renderAll();
     });
   }
@@ -1540,22 +1633,67 @@ document.addEventListener("DOMContentLoaded", async () => {
       document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       STATE.activeTab = btn.dataset.tab;
+      saveUiState();
       renderAll();
     });
   });
 
-  ["searchInput", "filterVehicle", "filterClaimStatus"].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) {
-      el.addEventListener("input", renderAll);
-      el.addEventListener("change", renderAll);
-    }
-  });
+  if (searchEl) {
+    searchEl.addEventListener("input", () => {
+      STATE.filters.search = searchEl.value;
+      saveUiState();
+      renderAll();
+    });
+  }
+  if (vehEl) {
+    vehEl.addEventListener("change", () => {
+      STATE.filters.vehicle = vehEl.value;
+      saveUiState();
+      renderAll();
+    });
+  }
+  if (statEl) {
+    statEl.addEventListener("change", () => {
+      STATE.filters.claimStatus = statEl.value;
+      saveUiState();
+      renderAll();
+    });
+  }
 
-  const stored = await chrome.storage.local.get(["televiaCache", "televiaAudits"]);
+  const stored = await chrome.storage.local.get(["televiaCache", "televiaAudits", "televiaUiState"]);
+
   if (stored && stored.televiaAudits) {
     STATE.audits = stored.televiaAudits;
   }
+
+  if (stored && stored.televiaUiState) {
+    const ui = stored.televiaUiState;
+    if (Array.isArray(ui.selectedTrips)) {
+      STATE.selectedTrips = new Set(ui.selectedTrips.map(String));
+    }
+    if (Array.isArray(ui.openAccordions)) {
+      STATE.openAccordions = new Set(ui.openAccordions.map(String));
+    }
+    if (ui.activeTab) {
+      STATE.activeTab = ui.activeTab;
+      document.querySelectorAll(".tab").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === STATE.activeTab);
+      });
+    }
+    if (typeof ui.allExpanded === "boolean") {
+      STATE.allExpanded = ui.allExpanded;
+      if (btnExpandAll) {
+        btnExpandAll.textContent = STATE.allExpanded ? "Colapsar Acordeones" : "Expandir Acordeones";
+      }
+    }
+    if (ui.filters) {
+      STATE.filters.search = ui.filters.search || "";
+      STATE.filters.vehicle = ui.filters.vehicle || "";
+      STATE.filters.claimStatus = ui.filters.claimStatus || "";
+      if (searchEl) searchEl.value = STATE.filters.search;
+    }
+  }
+
   if (stored && stored.televiaCache) {
     const c = stored.televiaCache;
     STATE.tags = c.tags || [];
