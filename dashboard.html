@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TeleVía Full Auditor</title>
+  <link rel="stylesheet" href="dashboard.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>TELEVÍA // FULL AUDITOR</h1>
+      <span id="tagsBadge" class="badge">Tags: detectando...</span>
+    </div>
+    <div class="actions">
+      <button id="btnSync" class="btn primary">Sincronizar Todo</button>
+      <button id="btnProfeco" class="btn profeco">Reporte PROFECO</button>
+      <button id="btnExpandAll" class="btn">Expandir Acordeones</button>
+      <button id="btnExportCsv" class="btn">Exportar CSV</button>
+      <button id="btnExportJson" class="btn">Exportar JSON</button>
+    </div>
+  </header>
+
+  <section id="statusPanel" class="status-panel">
+    <div class="status-row">
+      <span id="statusText">Inicializando...</span>
+      <span id="statusCounter"></span>
+    </div>
+    <div class="progress-bar">
+      <div id="progressFill" class="progress-fill"></div>
+    </div>
+  </section>
+
+  <section class="kpis">
+    <div class="kpi"><small>Total Viajes</small><strong id="kpiTrips">0</strong></div>
+    <div class="kpi"><small>Cobrado (Viajes)</small><strong id="kpiCharged">$0.00</strong></div>
+    <div class="kpi accent-green"><small>Bonificaciones</small><strong id="kpiRefunds">$0.00</strong></div>
+    <div class="kpi accent-amber"><small>Cobros Extra / Reclamo</small><strong id="kpiClaimCharges">$0.00</strong></div>
+    <div class="kpi"><small>Neto Real Pagado</small><strong id="kpiNet">$0.00</strong></div>
+    <div class="kpi accent-red"><small>Saldo por Recuperar</small><strong id="kpiPendingDiff">$0.00</strong></div>
+    <div class="kpi accent-cyan"><small>Viajes con Reclamo</small><strong id="kpiClaims">0</strong></div>
+  </section>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="trips">Viajes y Reclamos (<span id="countTrips">0</span>)</button>
+    <button class="tab" data-tab="claimsOnly">Solo con Reclamos (<span id="countClaimsOnly">0</span>)</button>
+    <button class="tab" data-tab="otherMovements">Otros Movimientos (<span id="countOtherMov">0</span>)</button>
+    <button class="tab" data-tab="events">Solicitudes / Tickets (<span id="countEvents">0</span>)</button>
+  </nav>
+
+  <section class="filters" id="filtersBar">
+    <input type="text" id="searchInput" placeholder="Buscar por ID Viaje, ID relacionado, estación, tag, texto de reclamo..." />
+    <select id="filterVehicle">
+      <option value="">Todos los vehículos</option>
+    </select>
+    <select id="filterClaimStatus">
+      <option value="">Todos los estatus de reclamo</option>
+    </select>
+    <span id="selectedBadge" class="badge">Seleccionados: 0</span>
+  </section>
+
+  <datalist id="allIdsDatalist"></datalist>
+
+  <main id="contentArea" class="content"></main>
+
+  <script src="dashboard.js"></script>
+</body>
+</html>
