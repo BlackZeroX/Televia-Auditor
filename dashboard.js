@@ -1808,17 +1808,34 @@ async function generateProfecoReport(tripsList) {
     </div>
 
     <h2>1. Resumen Consolidado de Viajes Reclamados (${totalUniqueTrips} Viajes Únicos · ${totalRecords} Registros)</h2>
-    <table>
+    <table class="summary-table">
+      <colgroup>
+        <col class="col-num-id" />
+        <col class="col-id" />
+        <col class="col-claim" />
+        <col class="col-date" />
+        <col class="col-st" />
+        <col class="col-veh" />
+        <col class="col-money" />
+        <col class="col-money" />
+        <col class="col-money" />
+        <col class="col-money" />
+        <col class="col-money" />
+        <col class="col-money" />
+        <col class="col-status" />
+        <col class="col-ref" />
+        <col class="col-notes" />
+      </colgroup>
       <thead>
         <tr>
-          <th>Viaje #</th><th>ID Viaje</th><th>No. Reclamo</th><th>Fecha Viaje</th><th>Estación</th><th>Vehículo Cobrado</th>
+          <th>Viaje</th><th>ID Viaje</th><th>No. Reclamo</th><th>Fecha Viaje</th><th>Estación</th><th>Vehículo</th>
           <th class="num">Cobrado</th><th class="num">Bonif.</th><th class="num">Extra</th>
-          <th class="num">Neto</th><th class="num">Debió Cobrar</th><th class="num">Diferencia</th>
-          <th>Estatus</th><th>Viajes de Referencia (${escapeHtml(globalRuleLabel)})</th><th>Notas / Observaciones</th>
+          <th class="num">Neto</th><th class="num">Debió</th><th class="num">Dif.</th>
+          <th>Estatus</th><th>Viajes de Ref. (${escapeHtml(globalRuleLabel)})</th><th>Notas / Observaciones</th>
         </tr>
       </thead>
-      <tbody>${summaryRows}</tbody>
-      <tfoot>
+      <tbody>
+        ${summaryRows}
         <tr class="summary-footer-row">
           <td colspan="6">TOTAL CONSOLIDADO: ${totalUniqueTrips} Viaje(s) Único(s) (${totalRecords} registro(s))</td>
           <td class="num">${formatMoney(totCobrado)}</td>
@@ -1829,10 +1846,10 @@ async function generateProfecoReport(tripsList) {
           <td class="num">${formatMoney(totRecuperar)}</td>
           <td colspan="3"></td>
         </tr>
-      </tfoot>
+      </tbody>
     </table>
 
-    <h2>2. Expediente Detallado por Viaje y Reclamo</h2>
+    <h2 class="section-break">2. Expediente Detallado por Viaje y Reclamo</h2>
     ${detailBlocks}
 
     ${eventsHtml}
