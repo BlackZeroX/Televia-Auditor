@@ -1,10 +1,16 @@
 {
   "manifest_version": 3,
   "name": "TeleVía Full Auditor",
-  "version": "1.0.1",
-  "description": "Carga automática del historial completo de viajes, movimientos, reclamos y solicitudes de TeleVía.",
-  "permissions": ["tabs", "storage", "scripting"],
-  "host_permissions": ["https://online.televia.com.mx/*"],
+  "version": "1.5.0",
+  "description": "Carga automática del historial completo de viajes, movimientos, reclamos y solicitudes de TeleVía con reporte PROFECO.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://online.televia.com.mx/*"
+  ],
   "action": {
     "default_title": "Abrir TeleVía Full Auditor"
   },
@@ -13,8 +19,12 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://online.televia.com.mx/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://online.televia.com.mx/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]

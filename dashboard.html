@@ -12,6 +12,8 @@
       <span class="dot"></span>
       <h1>TELEVÍA // FULL AUDITOR</h1>
       <span id="tagsBadge" class="badge">Tags: detectando...</span>
+      <span id="tagVehicleBadge" class="badge badge-interactive" title="Clic para configurar el vehículo del TAG y la ventana de búsqueda">Vehículo TAG: Sin configurar</span>
+      <span id="neighborRuleBadge" class="badge badge-interactive" title="Clic para configurar la ventana de tiempo de viaje anterior/posterior">Ref. Viajes: Mismo día</span>
     </div>
     <div class="actions">
       <button id="btnSync" class="btn primary">Sincronizar Todo</button>
@@ -61,8 +63,78 @@
   </section>
 
   <datalist id="allIdsDatalist"></datalist>
+  <datalist id="allTripsDatalist"></datalist>
 
   <main id="contentArea" class="content"></main>
+
+  <!-- Modal personalizado: Configuración antes del Reporte PROFECO -->
+  <div id="profecoConfigModal" class="modal-backdrop" aria-hidden="true">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="profecoModalTitle">
+      <div class="modal-header">
+        <h3 id="profecoModalTitle">Configuración del Reporte PROFECO</h3>
+        <button type="button" class="modal-close" id="btnCloseProfecoModal" title="Cerrar">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="profecoModalSubtitle" class="modal-subtitle"></p>
+
+        <div class="modal-section-label">1. Tipo de Vehículo Registrado en tu TAG</div>
+        <div id="profecoTagFields" class="modal-tag-list"></div>
+
+        <div class="modal-section-label" style="margin-top:16px;">2. Búsqueda de Viaje Anterior / Posterior (o Más Próximo)</div>
+        <div class="modal-tag-card modal-neighbor-card">
+          <div class="modal-field">
+            <label for="profecoNeighborMode">Criterio para buscar viajes de referencia</label>
+            <select id="profecoNeighborMode">
+              <option value="same_day">Solo el mismo día calendario</option>
+              <option value="window">Ventana de tiempo personalizada (± minutos / horas / días)</option>
+              <option value="nearest">Viaje más próximo anterior y posterior (sin límite de tiempo)</option>
+              <option value="nearest_single">Solo el viaje más próximo en tiempo (anterior o posterior, sin límite)</option>
+            </select>
+          </div>
+          <div id="profecoWindowRow" class="modal-inline-row" style="display:none;">
+            <div class="modal-field" style="flex:1;">
+              <label for="profecoWindowValue">Rango máximo (±)</label>
+              <input type="number" id="profecoWindowValue" min="1" step="1" value="24" placeholder="Ej. 24" />
+            </div>
+            <div class="modal-field" style="flex:1;">
+              <label for="profecoWindowUnit">Unidad de tiempo</label>
+              <select id="profecoWindowUnit">
+                <option value="minutes">Minutos</option>
+                <option value="hours" selected>Horas</option>
+                <option value="days">Días</option>
+              </select>
+            </div>
+          </div>
+          <div class="modal-hint" id="profecoNeighborHint">
+            También puedes fijar manualmente el ID del viaje anterior, posterior o más próximo dentro del acordeón de cada viaje.
+          </div>
+        </div>
+
+        <div id="profecoModalError" class="modal-error" style="display:none;"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" id="btnCancelProfecoModal">Cancelar</button>
+        <button type="button" class="btn primary" id="btnSaveOnlyProfecoModal">Solo Guardar</button>
+        <button type="button" class="btn profeco" id="btnConfirmProfecoModal">Guardar y Generar Reporte</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal personalizado de aviso -->
+  <div id="infoModal" class="modal-backdrop" aria-hidden="true">
+    <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="infoModalTitle">
+      <div class="modal-header">
+        <h3 id="infoModalTitle">Aviso</h3>
+        <button type="button" class="modal-close" id="btnCloseInfoModal" title="Cerrar">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="infoModalMessage" class="modal-subtitle"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn primary" id="btnOkInfoModal">Entendido</button>
+      </div>
+    </div>
+  </div>
 
   <script src="dashboard.js"></script>
 </body>

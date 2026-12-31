@@ -9,6 +9,13 @@ const STATE = {
   mergedTrips: [],
   otherMovements: [],
   audits: {},
+  tagVehicleConfig: {},
+  neighborConfig: {
+    mode: "same_day",
+    value: 24,
+    unit: "hours"
+  },
+  pendingReportTrips: null,
   selectedTrips: new Set(),
   openAccordions: new Set(),
   activeTab: "trips",
@@ -24,6 +31,14 @@ const STATE = {
 const MIN_YEAR = 2015;
 const PAGE_SIZE = 500;
 const DELAY_MS = 120;
+
+const STANDARD_VEHICLES = [
+  "MOTOCICLETAS",
+  "AUTOMOVIL",
+  "PICK-UP",
+  "CAMION",
+  "AUTOBUS"
+];
 
 const RELATION_TYPES = [
   { value: "referencia_valida", label: "Cruce válido / Referencia (no suma)", sign: 0, pill: "pill-cyan" },
@@ -73,6 +88,70 @@ function getMinuteKey(str) {
   return m ? m[1] : "";
 }
 
+function getDayKey(str) {
+  if (!str) return "";
+  const m = String(str).match(/(\d{2}\/\d{2}\/\d{4})/);
+  return m ? m[1] : "";
+}
+
+function getTimePart(str) {
+  if (!str) return "";
+  const m = String(str).match(/(\d{2}:\d{2}(?::\d{2})?)/);
+  return m ? m[1] : "";
+}
+
+function normalizeVehicleType(v) {
+  const clean = String(v || "").trim().toUpperCase();
+  if (!clean || clean.startsWith("N/D")) return "";
+  return clean.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+
+function formatTimeDelta(diffMs) {
+  if (!Number.isFinite(diffMs)) return "N/D";
+  const absMs = Math.abs(diffMs);
+  if (absMs < 1000) return "Mismo instante";
+
+  const dir = diffMs < 0 ? "antes" : "después";
+  const totalSec = Math.round(absMs / 1000);
+  if (totalSec < 60) return `${totalSec} seg ${dir}`;
+
+  const totalMin = Math.floor(totalSec / 60);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+
+  const parts = [];
+  if (days > 0) parts.push(`${days} ${days === 1 ? "día" : "días"}`);
+  if (hours > 0) parts.push(`${hours} h`);
+  if (mins > 0 && days === 0) parts.push(`${mins} min`);
+  if (parts.length === 0) parts.push("<1 min");
+
+  return `${parts.join(" ")} ${dir}`;
+}
+
+function getNeighborRuleShortLabel(cfg = STATE.neighborConfig) {
+  const mode = (cfg && cfg.mode) || "same_day";
+  if (mode === "same_day") return "Mismo día";
+  if (mode === "nearest") return "Más próximo (Antes/Después)";
+  if (mode === "nearest_single") return "Solo el más próximo";
+  const val = Math.max(1, Number((cfg && cfg.value) || 24));
+  const unitMap = {
+    minutes: val === 1 ? "minuto" : "minutos",
+    hours: val === 1 ? "hora" : "horas",
+    days: val === 1 ? "día" : "días"
+  };
+  const unitLabel = unitMap[(cfg && cfg.unit) || "hours"] || "horas";
+  return `Ventana ±${val} ${unitLabel}`;
+}
+
+function getWindowMs(cfg = STATE.neighborConfig) {
+  const val = Math.max(1, Number((cfg && cfg.value) || 24));
+  const unit = (cfg && cfg.unit) || "hours";
+  if (unit === "minutes") return val * 60 * 1000;
+  if (unit === "days") return val * 24 * 60 * 60 * 1000;
+  return val * 60 * 60 * 1000;
+}
+
 function isoDate(d) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -115,11 +194,428 @@ function updateSelectedBadge() {
   setText("selectedBadge", `Seleccionados: ${STATE.selectedTrips.size}`);
 }
 
+function updateTagVehicleBadge() {
+  const entries = Object.entries(STATE.tagVehicleConfig || {}).filter(
+    ([_tag, cfg]) => cfg && cfg.vehicleType
+  );
+  if (entries.length === 0) {
+    setText("tagVehicleBadge", "Vehículo TAG: Sin configurar");
+  } else if (entries.length === 1) {
+    const [_tag, cfg] = entries[0];
+    setText("tagVehicleBadge", `Vehículo TAG: ${cfg.vehicleType}`);
+  } else {
+    const summary = entries.map(([tag, cfg]) => `${tag}: ${cfg.vehicleType}`).join(" | ");
+    setText("tagVehicleBadge", `Vehículo TAG: ${summary}`);
+  }
+  setText("neighborRuleBadge", `Ref. Viajes: ${getNeighborRuleShortLabel(STATE.neighborConfig)}`);
+}
+
+function getRegisteredVehicleForTag(tag) {
+  const key = String(tag || "").trim();
+  if (key && STATE.tagVehicleConfig[key] && STATE.tagVehicleConfig[key].vehicleType) {
+    return STATE.tagVehicleConfig[key];
+  }
+  if (STATE.tagVehicleConfig.__DEFAULT__ && STATE.tagVehicleConfig.__DEFAULT__.vehicleType) {
+    return STATE.tagVehicleConfig.__DEFAULT__;
+  }
+  const firstKey = Object.keys(STATE.tagVehicleConfig).find(
+    (k) => STATE.tagVehicleConfig[k] && STATE.tagVehicleConfig[k].vehicleType
+  );
+  return firstKey ? STATE.tagVehicleConfig[firstKey] : null;
+}
+
 // ======================================================
-// PERSISTENCIA TOTAL (AUDITORÍAS + SELECCIÓN + UI)
+// MODALES PERSONALIZADOS (SIN POPUPS NATIVOS)
+// ======================================================
+function showInfoModal(title, message) {
+  const modal = document.getElementById("infoModal");
+  if (!modal) return;
+  setText("infoModalTitle", title || "Aviso");
+  setText("infoModalMessage", message || "");
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+}
+
+function closeInfoModal() {
+  const modal = document.getElementById("infoModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+function getAllVehicleChoices() {
+  const set = new Set(STANDARD_VEHICLES);
+  for (const t of STATE.mergedTrips) {
+    const v = String(t.tipoVehiculo || "").trim();
+    if (v && !v.startsWith("N/D")) set.add(v);
+  }
+  for (const cfg of Object.values(STATE.tagVehicleConfig || {})) {
+    if (cfg && cfg.vehicleType) set.add(cfg.vehicleType);
+  }
+  return Array.from(set);
+}
+
+function syncNeighborModalVisibility() {
+  const modeSel = document.getElementById("profecoNeighborMode");
+  const windowRow = document.getElementById("profecoWindowRow");
+  if (!modeSel || !windowRow) return;
+  windowRow.style.display = modeSel.value === "window" ? "flex" : "none";
+}
+
+function openProfecoConfigModal(tripsList, saveOnlyMode = false) {
+  if (!saveOnlyMode && (!tripsList || tripsList.length === 0)) {
+    showInfoModal(
+      "Sin viajes seleccionados",
+      "Selecciona al menos un viaje o reclamo con las casillas de la tabla antes de generar el reporte PROFECO."
+    );
+    return;
+  }
+
+  STATE.pendingReportTrips = saveOnlyMode ? null : tripsList;
+
+  const modal = document.getElementById("profecoConfigModal");
+  const fieldsBox = document.getElementById("profecoTagFields");
+  const errorBox = document.getElementById("profecoModalError");
+  const confirmBtn = document.getElementById("btnConfirmProfecoModal");
+  const saveOnlyBtn = document.getElementById("btnSaveOnlyProfecoModal");
+  const modeSel = document.getElementById("profecoNeighborMode");
+  const valInput = document.getElementById("profecoWindowValue");
+  const unitSel = document.getElementById("profecoWindowUnit");
+
+  if (!modal || !fieldsBox) return;
+
+  if (errorBox) {
+    errorBox.style.display = "none";
+    errorBox.textContent = "";
+  }
+
+  const tagSet = new Set();
+  if (Array.isArray(tripsList)) {
+    for (const t of tripsList) {
+      if (t.tag) tagSet.add(String(t.tag).trim());
+    }
+  }
+  if (tagSet.size === 0) {
+    for (const tg of STATE.tags || []) {
+      if (tg) tagSet.add(String(tg).trim());
+    }
+  }
+  if (tagSet.size === 0) {
+    tagSet.add("__DEFAULT__");
+  }
+
+  const targetTags = Array.from(tagSet);
+  const vehicleChoices = getAllVehicleChoices();
+
+  if (saveOnlyMode) {
+    setText(
+      "profecoModalSubtitle",
+      "Configura el vehículo registrado en tu TAG y la ventana de tiempo para comparar con viajes anteriores/posteriores (o el más próximo)."
+    );
+    if (confirmBtn) confirmBtn.style.display = "none";
+    if (saveOnlyBtn) saveOnlyBtn.style.display = "inline-block";
+  } else {
+    setText(
+      "profecoModalSubtitle",
+      `Se incluirán ${tripsList.length} viaje(s) en el reporte PROFECO. Confirma el vehículo registrado en tu TAG y cómo deseas buscar los viajes de referencia:`
+    );
+    if (confirmBtn) confirmBtn.style.display = "inline-block";
+    if (saveOnlyBtn) saveOnlyBtn.style.display = "none";
+  }
+
+  fieldsBox.innerHTML = targetTags.map((tagKey) => {
+    const saved = STATE.tagVehicleConfig[tagKey] || {};
+    const savedVeh = saved.vehicleType || "";
+    const savedDetail = saved.vehicleDetail || "";
+    const isCustom = savedVeh && !vehicleChoices.includes(savedVeh);
+    const displayTag = tagKey === "__DEFAULT__" ? "TAG Principal" : `TAG: ${tagKey}`;
+
+    const optionsHtml = [
+      `<option value="">-- Selecciona el tipo de vehículo --</option>`,
+      ...vehicleChoices.map((v) =>
+        `<option value="${escapeHtml(v)}" ${savedVeh === v ? "selected" : ""}>${escapeHtml(v)}</option>`
+      ),
+      `<option value="__CUSTOM__" ${isCustom ? "selected" : ""}>Otro (especificar manualmente)</option>`
+    ].join("");
+
+    return `
+      <div class="modal-tag-card" data-tag-key="${escapeHtml(tagKey)}">
+        <div class="modal-tag-title">${escapeHtml(displayTag)}</div>
+        <div class="modal-field">
+          <label>Tipo de vehículo registrado en el TAG *</label>
+          <select class="js-modal-veh-select">${optionsHtml}</select>
+        </div>
+        <div class="modal-field js-custom-veh-wrap" style="display:${isCustom ? "flex" : "none"};">
+          <label>Especifica el tipo de vehículo *</label>
+          <input type="text" class="js-modal-veh-custom" value="${escapeHtml(isCustom ? savedVeh : "")}" placeholder="Ej. MOTOCICLETAS" />
+        </div>
+        <div class="modal-field">
+          <label>Descripción / Placas del vehículo (opcional, aparecerá en el reporte)</label>
+          <input type="text" class="js-modal-veh-detail" value="${escapeHtml(savedDetail)}" placeholder="Ej. Motocicleta placas XXXX" />
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  fieldsBox.querySelectorAll(".modal-tag-card").forEach((card) => {
+    const sel = card.querySelector(".js-modal-veh-select");
+    const customWrap = card.querySelector(".js-custom-veh-wrap");
+    if (sel && customWrap) {
+      sel.addEventListener("change", () => {
+        customWrap.style.display = sel.value === "__CUSTOM__" ? "flex" : "none";
+      });
+    }
+  });
+
+  if (modeSel) modeSel.value = STATE.neighborConfig.mode || "same_day";
+  if (valInput) valInput.value = String(STATE.neighborConfig.value || 24);
+  if (unitSel) unitSel.value = STATE.neighborConfig.unit || "hours";
+  syncNeighborModalVisibility();
+
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+}
+
+function closeProfecoConfigModal() {
+  const modal = document.getElementById("profecoConfigModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+  STATE.pendingReportTrips = null;
+}
+
+async function submitProfecoConfigModal(andGenerateReport) {
+  const fieldsBox = document.getElementById("profecoTagFields");
+  const errorBox = document.getElementById("profecoModalError");
+  const modeSel = document.getElementById("profecoNeighborMode");
+  const valInput = document.getElementById("profecoWindowValue");
+  const unitSel = document.getElementById("profecoWindowUnit");
+  if (!fieldsBox) return;
+
+  const updates = {};
+  let missingTag = null;
+
+  fieldsBox.querySelectorAll(".modal-tag-card").forEach((card) => {
+    const tagKey = card.getAttribute("data-tag-key") || "__DEFAULT__";
+    const sel = card.querySelector(".js-modal-veh-select");
+    const customInput = card.querySelector(".js-modal-veh-custom");
+    const detailInput = card.querySelector(".js-modal-veh-detail");
+
+    let veh = sel ? sel.value.trim() : "";
+    if (veh === "__CUSTOM__") {
+      veh = customInput ? customInput.value.trim().toUpperCase() : "";
+    }
+
+    if (!veh) {
+      if (!missingTag) missingTag = tagKey === "__DEFAULT__" ? "TAG Principal" : tagKey;
+      return;
+    }
+
+    updates[tagKey] = {
+      vehicleType: veh,
+      vehicleDetail: detailInput ? detailInput.value.trim() : ""
+    };
+  });
+
+  if (missingTag) {
+    if (errorBox) {
+      errorBox.textContent = `Debes indicar el tipo de vehículo registrado para ${missingTag}.`;
+      errorBox.style.display = "block";
+    }
+    return;
+  }
+
+  const chosenMode = modeSel ? modeSel.value : "same_day";
+  const rawVal = valInput ? parseInt(valInput.value, 10) : 24;
+  if (chosenMode === "window" && (!Number.isFinite(rawVal) || rawVal < 1)) {
+    if (errorBox) {
+      errorBox.textContent = "Indica un valor de tiempo válido mayor o igual a 1.";
+      errorBox.style.display = "block";
+    }
+    return;
+  }
+
+  STATE.neighborConfig = {
+    mode: chosenMode,
+    value: Number.isFinite(rawVal) && rawVal >= 1 ? rawVal : 24,
+    unit: unitSel ? unitSel.value : "hours"
+  };
+
+  Object.assign(STATE.tagVehicleConfig, updates);
+  await Promise.all([saveTagVehicleConfig(), saveNeighborConfig()]);
+  updateTagVehicleBadge();
+
+  const tripsToReport = STATE.pendingReportTrips;
+  closeProfecoConfigModal();
+
+  if (andGenerateReport && Array.isArray(tripsToReport) && tripsToReport.length > 0) {
+    await generateProfecoReport(tripsToReport);
+  }
+}
+
+// ======================================================
+// CONTEXTO DE VIAJES DE REFERENCIA (VENTANA / MÁS PRÓXIMO / MANUAL)
+// ======================================================
+function getTripNeighbors(trip, cfg = STATE.neighborConfig) {
+  const mode = (cfg && cfg.mode) || "same_day";
+  const dayKey = getDayKey(trip.fechaViaje);
+  const baseRuleLabel = mode === "same_day"
+    ? `Mismo día (${dayKey || "N/D"})`
+    : getNeighborRuleShortLabel(cfg);
+
+  const tripExactDate = String(trip.fechaViaje || "").trim();
+  const candidates = STATE.mergedTrips
+    .filter((other) => {
+      if (other.idViaje === trip.idViaje) return false;
+      if (trip.tag && other.tag && other.tag !== trip.tag) return false;
+      if (!other._ts) return false;
+      // Excluir registros del mismo cruce exacto (misma fecha/hora al segundo por reembolsos/dobles cobros)
+      if (tripExactDate && String(other.fechaViaje || "").trim() === tripExactDate) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      if (a._ts !== b._ts) return a._ts - b._ts;
+      return String(a.idViaje).localeCompare(String(b.idViaje));
+    });
+
+  let prevTrip = null;
+  let nextTrip = null;
+  let prevIsManual = false;
+  let nextIsManual = false;
+  let nearestSingleTrip = null;
+  let nearestSingleIsManual = false;
+
+  if (trip._ts) {
+    const beforeAll = candidates.filter(
+      (o) => o._ts < trip._ts || (o._ts === trip._ts && String(o.idViaje) < String(trip.idViaje))
+    );
+    const afterAll = candidates.filter(
+      (o) => o._ts > trip._ts || (o._ts === trip._ts && String(o.idViaje) > String(trip.idViaje))
+    );
+
+    if (mode === "same_day") {
+      const beforeDay = beforeAll.filter((o) => getDayKey(o.fechaViaje) === dayKey);
+      const afterDay = afterAll.filter((o) => getDayKey(o.fechaViaje) === dayKey);
+      prevTrip = beforeDay.length > 0 ? beforeDay[beforeDay.length - 1] : null;
+      nextTrip = afterDay.length > 0 ? afterDay[0] : null;
+    } else if (mode === "window") {
+      const windowMs = getWindowMs(cfg);
+      const beforeWin = beforeAll.filter((o) => (trip._ts - o._ts) <= windowMs);
+      const afterWin = afterAll.filter((o) => (o._ts - trip._ts) <= windowMs);
+      prevTrip = beforeWin.length > 0 ? beforeWin[beforeWin.length - 1] : null;
+      nextTrip = afterWin.length > 0 ? afterWin[0] : null;
+    } else if (mode === "nearest") {
+      prevTrip = beforeAll.length > 0 ? beforeAll[beforeAll.length - 1] : null;
+      nextTrip = afterAll.length > 0 ? afterAll[0] : null;
+    } else if (mode === "nearest_single") {
+      const candPrev = beforeAll.length > 0 ? beforeAll[beforeAll.length - 1] : null;
+      const candNext = afterAll.length > 0 ? afterAll[0] : null;
+      if (candPrev && candNext) {
+        const dPrev = Math.abs(trip._ts - candPrev._ts);
+        const dNext = Math.abs(candNext._ts - trip._ts);
+        nearestSingleTrip = dPrev <= dNext ? candPrev : candNext;
+      } else {
+        nearestSingleTrip = candPrev || candNext || null;
+      }
+      if (nearestSingleTrip) {
+        if (nearestSingleTrip._ts <= trip._ts) prevTrip = nearestSingleTrip;
+        else nextTrip = nearestSingleTrip;
+      }
+    }
+  }
+
+  // Overrides manuales por viaje (si el usuario los especificó en el acordeón)
+  const manualRefs = trip.manualRefs || {};
+  const manualNearestId = String(manualRefs.nearestId || "").trim();
+  const manualPrevId = String(manualRefs.prevId || "").trim();
+  const manualNextId = String(manualRefs.nextId || "").trim();
+
+  if (manualNearestId) {
+    const foundNearest = STATE.mergedTrips.find((x) => x.idViaje === manualNearestId);
+    if (foundNearest) {
+      nearestSingleTrip = foundNearest;
+      nearestSingleIsManual = true;
+      if (!manualPrevId && (!trip._ts || !foundNearest._ts || foundNearest._ts <= trip._ts)) {
+        prevTrip = foundNearest;
+        prevIsManual = true;
+      } else if (!manualNextId && foundNearest._ts > trip._ts) {
+        nextTrip = foundNearest;
+        nextIsManual = true;
+      }
+    }
+  }
+
+  if (manualPrevId) {
+    const foundPrev = STATE.mergedTrips.find((x) => x.idViaje === manualPrevId);
+    if (foundPrev) {
+      prevTrip = foundPrev;
+      prevIsManual = true;
+    }
+  }
+
+  if (manualNextId) {
+    const foundNext = STATE.mergedTrips.find((x) => x.idViaje === manualNextId);
+    if (foundNext) {
+      nextTrip = foundNext;
+      nextIsManual = true;
+    }
+  }
+
+  const prevDiffMs = prevTrip && trip._ts && prevTrip._ts ? (prevTrip._ts - trip._ts) : NaN;
+  const nextDiffMs = nextTrip && trip._ts && nextTrip._ts ? (nextTrip._ts - trip._ts) : NaN;
+
+  // Determinar cuál es el más próximo de los dos
+  let closestSide = null;
+  if (nearestSingleIsManual && nearestSingleTrip) {
+    if (prevTrip && prevTrip.idViaje === nearestSingleTrip.idViaje) closestSide = "prev";
+    else if (nextTrip && nextTrip.idViaje === nearestSingleTrip.idViaje) closestSide = "next";
+  } else if (prevTrip && nextTrip && Number.isFinite(prevDiffMs) && Number.isFinite(nextDiffMs)) {
+    closestSide = Math.abs(prevDiffMs) <= Math.abs(nextDiffMs) ? "prev" : "next";
+  } else if (prevTrip) {
+    closestSide = "prev";
+  } else if (nextTrip) {
+    closestSide = "next";
+  }
+
+  const currVeh = normalizeVehicleType(trip.tipoVehiculo);
+  const prevVeh = prevTrip ? normalizeVehicleType(prevTrip.tipoVehiculo) : "";
+  const nextVeh = nextTrip ? normalizeVehicleType(nextTrip.tipoVehiculo) : "";
+
+  const prevDiscrepancy = Boolean(currVeh && prevVeh && currVeh !== prevVeh);
+  const nextDiscrepancy = Boolean(currVeh && nextVeh && currVeh !== nextVeh);
+
+  return {
+    mode,
+    dayKey,
+    ruleLabel: baseRuleLabel,
+    prevTrip,
+    nextTrip,
+    prevIsManual,
+    nextIsManual,
+    prevDiffMs,
+    nextDiffMs,
+    prevDeltaLabel: Number.isFinite(prevDiffMs) ? formatTimeDelta(prevDiffMs) : "",
+    nextDeltaLabel: Number.isFinite(nextDiffMs) ? formatTimeDelta(nextDiffMs) : "",
+    closestSide,
+    prevDiscrepancy,
+    nextDiscrepancy,
+    hasDiscrepancy: prevDiscrepancy || nextDiscrepancy
+  };
+}
+
+// ======================================================
+// PERSISTENCIA TOTAL (AUDITORÍAS + SELECCIÓN + UI + TAG + VENTANA)
 // ======================================================
 async function saveAudits() {
   await chrome.storage.local.set({ televiaAudits: STATE.audits });
+}
+
+async function saveTagVehicleConfig() {
+  await chrome.storage.local.set({ televiaTagConfig: STATE.tagVehicleConfig });
+}
+
+async function saveNeighborConfig() {
+  await chrome.storage.local.set({ televiaNeighborConfig: STATE.neighborConfig });
 }
 
 async function saveUiState() {
@@ -136,7 +632,12 @@ async function saveUiState() {
 
 function ensureAuditEntry(idViaje) {
   if (!STATE.audits[idViaje]) {
-    STATE.audits[idViaje] = { expectedAmount: null, linkedIds: [], profecoNotes: [] };
+    STATE.audits[idViaje] = {
+      expectedAmount: null,
+      linkedIds: [],
+      profecoNotes: [],
+      manualRefs: { prevId: "", nextId: "", nearestId: "" }
+    };
   }
   if (!Array.isArray(STATE.audits[idViaje].linkedIds)) {
     STATE.audits[idViaje].linkedIds = [];
@@ -144,17 +645,31 @@ function ensureAuditEntry(idViaje) {
   if (!Array.isArray(STATE.audits[idViaje].profecoNotes)) {
     STATE.audits[idViaje].profecoNotes = [];
   }
+  if (!STATE.audits[idViaje].manualRefs || typeof STATE.audits[idViaje].manualRefs !== "object") {
+    STATE.audits[idViaje].manualRefs = { prevId: "", nextId: "", nearestId: "" };
+  }
   return STATE.audits[idViaje];
 }
 
 function getAuditFor(idViaje) {
   if (!STATE.audits[idViaje]) {
-    return { expectedAmount: null, linkedIds: [], profecoNotes: [] };
+    return {
+      expectedAmount: null,
+      linkedIds: [],
+      profecoNotes: [],
+      manualRefs: { prevId: "", nextId: "", nearestId: "" }
+    };
   }
+  const refs = STATE.audits[idViaje].manualRefs || {};
   return {
     expectedAmount: STATE.audits[idViaje].expectedAmount ?? null,
     linkedIds: Array.isArray(STATE.audits[idViaje].linkedIds) ? STATE.audits[idViaje].linkedIds : [],
-    profecoNotes: Array.isArray(STATE.audits[idViaje].profecoNotes) ? STATE.audits[idViaje].profecoNotes : []
+    profecoNotes: Array.isArray(STATE.audits[idViaje].profecoNotes) ? STATE.audits[idViaje].profecoNotes : [],
+    manualRefs: {
+      prevId: String(refs.prevId || ""),
+      nextId: String(refs.nextId || ""),
+      nearestId: String(refs.nearestId || "")
+    }
   };
 }
 
@@ -187,15 +702,18 @@ function lookupRecordById(targetId) {
 
 function populateIdsDatalist() {
   const dl = document.getElementById("allIdsDatalist");
-  if (!dl) return;
+  const tripsDl = document.getElementById("allTripsDatalist");
   const seen = new Set();
   const options = [];
+  const tripOptions = [];
 
-  for (const t of STATE.travels) {
+  for (const t of STATE.mergedTrips) {
     const id = String(t.idViaje || "");
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    options.push(`<option value="${escapeHtml(id)}">Viaje | ${escapeHtml(t.fechaSalida || "")} | ${formatMoney(parseMoney(t.importe))} | ${escapeHtml(t.estacionEntrada || "")}</option>`);
+    const opt = `<option value="${escapeHtml(id)}">Viaje | ${escapeHtml(t.fechaViaje || "")} | ${escapeHtml(t.tipoVehiculo || "")} | ${formatMoney(t.cobrado)} | ${escapeHtml(t.estacionEntrada || "")}</option>`;
+    options.push(opt);
+    tripOptions.push(opt);
   }
   for (const m of STATE.movements) {
     const id = String(m.idConcepto || m.idViaje || "");
@@ -203,7 +721,8 @@ function populateIdsDatalist() {
     seen.add(id);
     options.push(`<option value="${escapeHtml(id)}">Mov | ${escapeHtml(m.fechaConcepto || "")} | ${formatMoney(parseMoney(m.importeCobrado || m.importe))} | ${escapeHtml(m.tipoMovimiento || "")}</option>`);
   }
-  dl.innerHTML = options.join("");
+  if (dl) dl.innerHTML = options.join("");
+  if (tripsDl) tripsDl.innerHTML = tripOptions.join("");
 }
 
 // ======================================================
@@ -645,6 +1164,7 @@ function correlateData() {
       : null;
     trip.linkedIds = linkedIds;
     trip.profecoNotes = audit.profecoNotes;
+    trip.manualRefs = audit.manualRefs;
     trip.diferencia = trip.expectedAmount !== null ? (trip.neto - trip.expectedAmount) : null;
     trip._ts = parseMxDate(trip.fechaViaje);
     trip._minKey = getMinuteKey(trip.fechaViaje);
@@ -696,17 +1216,97 @@ function correlateData() {
 }
 
 // ======================================================
-// GENERADOR DE REPORTE FORMAL PROFECO (CSP-SAFE)
+// AGRUPADOR DE VIAJES POR FECHA/HORA EXACTA PARA REPORTE
+// ======================================================
+function getTripGroupKey(trip) {
+  const exactDate = String(trip.fechaViaje || "").trim();
+  const tag = String(trip.tag || "").trim();
+  if (!exactDate) return `ID|${trip.idViaje}`;
+  return `${tag}|${exactDate}`;
+}
+
+function groupTripsForReport(tripsList) {
+  const groupMap = new Map();
+  const orderedGroups = [];
+
+  for (const t of tripsList) {
+    const key = getTripGroupKey(t);
+    if (!groupMap.has(key)) {
+      const grp = {
+        key,
+        groupNumber: orderedGroups.length + 1,
+        fechaViaje: t.fechaViaje || "N/D",
+        tag: t.tag || "",
+        trips: []
+      };
+      groupMap.set(key, grp);
+      orderedGroups.push(grp);
+    }
+    groupMap.get(key).trips.push(t);
+  }
+
+  for (const grp of orderedGroups) {
+    const items = grp.trips;
+    grp.recordCount = items.length;
+    grp.isGrouped = items.length > 1;
+    grp.cobrado = items.reduce((s, t) => s + t.cobrado, 0);
+    grp.bonificacion = items.reduce((s, t) => s + t.bonificacion, 0);
+    grp.cobroPorReclamo = items.reduce((s, t) => s + t.cobroPorReclamo, 0);
+    grp.neto = items.reduce((s, t) => s + t.neto, 0);
+    grp.hasExpected = items.some((t) => t.expectedAmount !== null);
+    grp.expectedAmount = grp.hasExpected
+      ? items.reduce((s, t) => s + (t.expectedAmount !== null ? t.expectedAmount : t.neto), 0)
+      : null;
+    grp.diferencia = grp.hasExpected
+      ? items.reduce((s, t) => s + (t.diferencia !== null ? t.diferencia : 0), 0)
+      : null;
+    grp.recuperar = items.reduce((s, t) => s + (t.diferencia !== null && t.diferencia > 0 ? t.diferencia : 0), 0);
+
+    const estSet = new Set();
+    for (const t of items) {
+      const est = t.estacionEntrada === t.estacionSalida
+        ? t.estacionEntrada
+        : `${t.estacionEntrada} -> ${t.estacionSalida}`;
+      if (est && est.trim()) estSet.add(est.trim());
+    }
+    grp.estacionLabel = Array.from(estSet).join(" / ") || "N/D";
+  }
+
+  return orderedGroups;
+}
+
+// ======================================================
+// GENERADOR DE REPORTE FORMAL PROFECO
 // ======================================================
 async function generateProfecoReport(tripsList) {
   if (!tripsList || tripsList.length === 0) {
-    alert("Selecciona al menos un viaje o reclamo con las casillas para generar el reporte PROFECO.");
+    showInfoModal(
+      "Sin viajes seleccionados",
+      "Selecciona al menos un viaje o reclamo con las casillas para generar el reporte PROFECO."
+    );
     return;
   }
 
+  const tripGroups = groupTripsForReport(tripsList);
+  const groupedCount = tripGroups.filter((g) => g.isGrouped).length;
+  const totalUniqueTrips = tripGroups.length;
+  const totalRecords = tripsList.length;
+
   const cuentas = Array.from(new Set(tripsList.map((t) => t.cuenta).filter(Boolean))).join(", ") || "N/D";
-  const tags = Array.from(new Set(tripsList.map((t) => t.tag).filter(Boolean))).join(", ") || STATE.tags.join(", ") || "N/D";
+  const uniqueTags = Array.from(new Set(tripsList.map((t) => t.tag).filter(Boolean)));
+  const tags = uniqueTags.join(", ") || STATE.tags.join(", ") || "N/D";
   const nowStr = new Date().toLocaleString("es-MX");
+  const globalRuleLabel = getNeighborRuleShortLabel(STATE.neighborConfig);
+
+  const registeredTagsSummary = (uniqueTags.length > 0 ? uniqueTags : ["__DEFAULT__"])
+    .map((tg) => {
+      const cfg = getRegisteredVehicleForTag(tg);
+      if (!cfg || !cfg.vehicleType) return null;
+      const prefix = uniqueTags.length > 1 && tg !== "__DEFAULT__" ? `${tg}: ` : "";
+      return `${prefix}${cfg.vehicleType}${cfg.vehicleDetail ? ` (${cfg.vehicleDetail})` : ""}`;
+    })
+    .filter(Boolean)
+    .join(" | ") || "No especificado";
 
   const totCobrado = tripsList.reduce((s, t) => s + t.cobrado, 0);
   const totBonif = tripsList.reduce((s, t) => s + t.bonificacion, 0);
@@ -715,154 +1315,445 @@ async function generateProfecoReport(tripsList) {
   const totDebio = tripsList.reduce((s, t) => s + (t.expectedAmount !== null ? t.expectedAmount : t.neto), 0);
   const totRecuperar = tripsList.reduce((s, t) => s + (t.diferencia !== null && t.diferencia > 0 ? t.diferencia : 0), 0);
 
-  const summaryRows = tripsList.map((t, i) => {
-    const folios = t.reclamos.map((c) => `#${c.idAclaracion || "N/D"}`).join(", ") || "Sin folio";
-    const estatus = t.reclamos.map((c) => `${c.estado || ""}${c.dictamen ? " / " + c.dictamen : ""}`).join("; ") || "N/D";
-    const est = t.estacionEntrada === t.estacionSalida ? t.estacionEntrada : `${t.estacionEntrada} -> ${t.estacionSalida}`;
-    const notesCell = t.profecoNotes && t.profecoNotes.length > 0
-      ? t.profecoNotes.map((n) => `<div style="margin-bottom:4px;">${n.title ? `<strong>${escapeHtml(n.title)}:</strong> ` : ""}${escapeHtml(n.text)}</div>`).join("")
-      : `<span class="muted">—</span>`;
+  // Contar viajes únicos y registros por caseta
+  const stationStats = new Map();
+  for (const grp of tripGroups) {
+    const stationsInGroup = new Set();
+    for (const t of grp.trips) {
+      const rawNames = [t.estacionEntrada, t.estacionSalida].filter(Boolean);
+      const uniqueForRecord = new Set(rawNames.map((n) => String(n).trim()).filter(Boolean));
+      for (const name of uniqueForRecord) {
+        if (!stationStats.has(name)) {
+          stationStats.set(name, { name, uniqueTrips: 0, records: 0, count: 0 });
+        }
+        stationStats.get(name).records += 1;
+        stationStats.get(name).count += 1;
+        stationsInGroup.add(name);
+      }
+    }
+    for (const name of stationsInGroup) {
+      stationStats.get(name).uniqueTrips += 1;
+    }
+  }
+  const stations = Array.from(stationStats.values());
 
-    return `
-      <tr>
-        <td>${i + 1}</td>
-        <td class="mono">${escapeHtml(t.idViaje)}</td>
-        <td class="mono">${escapeHtml(folios)}</td>
-        <td class="mono">${escapeHtml(t.fechaViaje)}</td>
-        <td>${escapeHtml(est)}</td>
-        <td>${escapeHtml(t.tipoVehiculo)}</td>
-        <td class="num">${formatMoney(t.cobrado)}</td>
-        <td class="num">${formatMoney(t.bonificacion)}</td>
-        <td class="num">${formatMoney(t.cobroPorReclamo)}</td>
-        <td class="num">${formatMoney(t.neto)}</td>
-        <td class="num">${t.expectedAmount !== null ? formatMoney(t.expectedAmount) : "N/D"}</td>
-        <td class="num bold">${t.diferencia !== null ? formatMoney(t.diferencia) : "N/D"}</td>
-        <td>${escapeHtml(estatus)}</td>
-        <td style="white-space:pre-wrap;">${notesCell}</td>
-      </tr>
-    `;
+  const contextsById = new Map();
+  const tagCheckById = new Map();
+  let totalTagDiscrepancies = 0;
+
+  for (const t of tripsList) {
+    contextsById.set(t.idViaje, getTripNeighbors(t, STATE.neighborConfig));
+    const regCfg = getRegisteredVehicleForTag(t.tag);
+    const regType = regCfg && regCfg.vehicleType ? regCfg.vehicleType : "";
+    const regNorm = normalizeVehicleType(regType);
+    const currNorm = normalizeVehicleType(t.tipoVehiculo);
+    const tagDiscrepancy = Boolean(regNorm && currNorm && regNorm !== currNorm);
+    const tagMatches = Boolean(regNorm && currNorm && regNorm === currNorm);
+    if (tagDiscrepancy) totalTagDiscrepancies++;
+    tagCheckById.set(t.idViaje, {
+      regType,
+      regDetail: regCfg && regCfg.vehicleDetail ? regCfg.vehicleDetail : "",
+      tagDiscrepancy,
+      tagMatches
+    });
+  }
+
+  const summaryRows = tripGroups.map((grp) => {
+    const groupHeaderRow = grp.isGrouped
+      ? `
+        <tr class="group-header-row">
+          <td colspan="6">
+            <span class="group-badge">VIAJE #${grp.groupNumber}</span>
+            <strong>Mismo evento de cruce (${escapeHtml(grp.fechaViaje)})</strong> · ${escapeHtml(grp.estacionLabel)} ·
+            <strong>${grp.recordCount} registros agrupados</strong> (reembolsos / abonos / recobros)
+          </td>
+          <td class="num bold">${formatMoney(grp.cobrado)}</td>
+          <td class="num bold">${formatMoney(grp.bonificacion)}</td>
+          <td class="num bold">${formatMoney(grp.cobroPorReclamo)}</td>
+          <td class="num bold">${formatMoney(grp.neto)}</td>
+          <td class="num bold">${grp.expectedAmount !== null ? formatMoney(grp.expectedAmount) : "N/D"}</td>
+          <td class="num bold">${grp.diferencia !== null ? formatMoney(grp.diferencia) : "N/D"}</td>
+          <td colspan="3" class="mono">Subtotal consolidado del Viaje #${grp.groupNumber}</td>
+        </tr>
+      `
+      : "";
+
+    const memberRows = grp.trips.map((t, idxInGroup) => {
+      const folios = t.reclamos.map((c) => `#${c.idAclaracion || "N/D"}`).join(", ") || "Sin folio";
+      const estatus = t.reclamos.map((c) => `${c.estado || ""}${c.dictamen ? " / " + c.dictamen : ""}`).join("; ") || "N/D";
+      const est = t.estacionEntrada === t.estacionSalida ? t.estacionEntrada : `${t.estacionEntrada} -> ${t.estacionSalida}`;
+      const notesCell = t.profecoNotes && t.profecoNotes.length > 0
+        ? t.profecoNotes.map((n) => `<div style="margin-bottom:4px;">${n.title ? `<strong>${escapeHtml(n.title)}:</strong> ` : ""}${escapeHtml(n.text)}</div>`).join("")
+        : `<span class="muted">—</span>`;
+
+      const ctx = contextsById.get(t.idViaje);
+      const tchk = tagCheckById.get(t.idViaje);
+
+      const buildSummaryNeighborLine = (label, item, deltaLabel, isDiff, isClosest, isManual, emptyMsg) => {
+        if (!item) {
+          return `<div class="ctx-line muted"><strong>${escapeHtml(label)}:</strong> ${escapeHtml(emptyMsg)}</div>`;
+        }
+        const dateDisplay = getDayKey(item.fechaViaje) === ctx.dayKey
+          ? (getTimePart(item.fechaViaje) || item.fechaViaje)
+          : item.fechaViaje;
+        return `
+          <div class="ctx-line">
+            <strong>${escapeHtml(label)}:</strong>
+            <span class="mono">#${escapeHtml(item.idViaje)}</span>
+            (${escapeHtml(dateDisplay)}${deltaLabel ? ` · ${escapeHtml(deltaLabel)}` : ""} · ${escapeHtml(item.tipoVehiculo)})
+            ${isClosest ? ` <span class="badge-closest">★ Más próximo</span>` : ""}
+            ${isManual ? ` <span class="badge-manual">Manual</span>` : ""}
+            ${isDiff ? ` <span class="badge-diff">⚠ DISCREPANCIA</span>` : ""}
+          </div>
+        `;
+      };
+
+      let neighborSummaryHtml = "";
+      if (ctx.mode === "nearest_single" && !(ctx.prevTrip && ctx.nextTrip)) {
+        const onlyItem = ctx.prevTrip || ctx.nextTrip;
+        const isPrev = Boolean(ctx.prevTrip);
+        neighborSummaryHtml = buildSummaryNeighborLine(
+          "Más próximo",
+          onlyItem,
+          isPrev ? ctx.prevDeltaLabel : ctx.nextDeltaLabel,
+          isPrev ? ctx.prevDiscrepancy : ctx.nextDiscrepancy,
+          Boolean(onlyItem),
+          isPrev ? ctx.prevIsManual : ctx.nextIsManual,
+          "Sin viaje de referencia"
+        );
+      } else {
+        neighborSummaryHtml =
+          buildSummaryNeighborLine(
+            "Antes",
+            ctx.prevTrip,
+            ctx.prevDeltaLabel,
+            ctx.prevDiscrepancy,
+            ctx.closestSide === "prev",
+            ctx.prevIsManual,
+            "Sin viaje previo en el rango"
+          ) +
+          buildSummaryNeighborLine(
+            "Después",
+            ctx.nextTrip,
+            ctx.nextDeltaLabel,
+            ctx.nextDiscrepancy,
+            ctx.closestSide === "next",
+            ctx.nextIsManual,
+            "Sin viaje posterior en el rango"
+          );
+      }
+
+      const flags = [];
+      if (tchk.tagDiscrepancy) {
+        flags.push(`<span class="badge-diff">⚠ VS TAG (${escapeHtml(tchk.regType)})</span>`);
+      } else if (tchk.tagMatches) {
+        flags.push(`<span class="badge-ok">✓ Igual a TAG</span>`);
+      }
+      if (ctx.hasDiscrepancy) {
+        flags.push(`<span class="badge-diff">⚠ VS REF. VIAJE</span>`);
+      }
+
+      const counterCell = grp.isGrouped
+        ? `<span class="group-badge">V-${grp.groupNumber}</span><span class="group-sub">Reg. ${idxInGroup + 1}/${grp.recordCount}</span>`
+        : `<span class="trip-num-badge">V-${grp.groupNumber}</span>`;
+
+      return `
+        <tr class="${grp.isGrouped ? "group-member-row" : ""}">
+          <td>${counterCell}</td>
+          <td class="mono">${escapeHtml(t.idViaje)}</td>
+          <td class="mono">${escapeHtml(folios)}</td>
+          <td class="mono">${escapeHtml(t.fechaViaje)}</td>
+          <td>${escapeHtml(est)}</td>
+          <td>${escapeHtml(t.tipoVehiculo)}${flags.length ? `<div style="margin-top:3px;display:flex;flex-direction:column;gap:2px;">${flags.join("")}</div>` : ""}</td>
+          <td class="num">${formatMoney(t.cobrado)}</td>
+          <td class="num">${formatMoney(t.bonificacion)}</td>
+          <td class="num">${formatMoney(t.cobroPorReclamo)}</td>
+          <td class="num">${formatMoney(t.neto)}</td>
+          <td class="num">${t.expectedAmount !== null ? formatMoney(t.expectedAmount) : "N/D"}</td>
+          <td class="num bold">${t.diferencia !== null ? formatMoney(t.diferencia) : "N/D"}</td>
+          <td>${escapeHtml(estatus)}</td>
+          <td>${neighborSummaryHtml}</td>
+          <td style="white-space:pre-wrap;">${notesCell}</td>
+        </tr>
+      `;
+    }).join("");
+
+    return groupHeaderRow + memberRows;
   }).join("");
 
-  const detailBlocks = tripsList.map((t, i) => {
-    const est = t.estacionEntrada === t.estacionSalida ? t.estacionEntrada : `${t.estacionEntrada} -> ${t.estacionSalida}`;
-    const claimsHtml = t.reclamos.length === 0
-      ? `<p class="muted">Sin aclaraciones registradas en el portal para este viaje.</p>`
-      : t.reclamos.map((c) => `
-        <div class="claim-box">
-          <div class="claim-head">
-            <strong>Reclamo / Aclaración #${escapeHtml(c.idAclaracion || "N/D")}</strong>
-            <span>Estatus: <strong>${escapeHtml(c.estado || "N/D")}</strong> | Dictamen: <strong>${escapeHtml(c.dictamen || "N/D")}</strong></span>
-          </div>
-          <div class="meta-line">
-            Fecha de apertura: <strong>${escapeHtml(c.fechaApertura || "N/D")}</strong> |
-            Fecha de actualización: <strong>${escapeHtml(c.fechaActualizacion || "N/D")}</strong>
-          </div>
-          <div class="text-block">
-            <div class="label">Texto del reclamo presentado por el consumidor:</div>
-            <div class="quote">${escapeHtml(c.textoAclaracion || "Sin texto")}</div>
-          </div>
-          <div class="text-block">
-            <div class="label">Respuesta emitida por TeleVía:</div>
-            <div class="quote">${escapeHtml(c.textoRespuesta || "Sin respuesta registrada")}</div>
+  const detailBlocks = tripGroups.map((grp) => {
+    const groupBannerHtml = grp.isGrouped
+      ? `
+        <div class="group-detail-banner">
+          <h3>Viaje #${grp.groupNumber} — Cruce del ${escapeHtml(grp.fechaViaje)} (${grp.recordCount} registros agrupados · ${escapeHtml(grp.estacionLabel)})</h3>
+          <div class="group-detail-stats">
+            <span>Cobrado acumulado: <strong>${formatMoney(grp.cobrado)}</strong></span>
+            <span>Bonificaciones: <strong>${formatMoney(grp.bonificacion)}</strong></span>
+            <span>Cobros Extra: <strong>${formatMoney(grp.cobroPorReclamo)}</strong></span>
+            <span>Neto real del cruce: <strong>${formatMoney(grp.neto)}</strong></span>
+            <span>Debió cobrar: <strong>${grp.expectedAmount !== null ? formatMoney(grp.expectedAmount) : "N/D"}</strong></span>
+            <span>A recuperar: <strong>${formatMoney(grp.recuperar)}</strong></span>
           </div>
         </div>
-      `).join("");
+      `
+      : "";
 
-    const notesHtml = t.profecoNotes.length === 0 ? "" : `
-      <h4>Observaciones y Textos Adicionales del Consumidor</h4>
-      ${t.profecoNotes.map((n, nIdx) => `
-        <div class="note-box">
-          <div class="note-head">
-            <strong>${escapeHtml(n.title || `Observación #${nIdx + 1}`)}</strong>
-            ${n.createdAt ? `<span class="meta-line">${escapeHtml(n.createdAt)}</span>` : ""}
+    const memberSectionsHtml = grp.trips.map((t, idxInGroup) => {
+      const est = t.estacionEntrada === t.estacionSalida ? t.estacionEntrada : `${t.estacionEntrada} -> ${t.estacionSalida}`;
+      const ctx = contextsById.get(t.idViaje);
+      const tchk = tagCheckById.get(t.idViaje);
+      const regNorm = normalizeVehicleType(tchk.regType);
+
+      const sectionHeading = grp.isGrouped
+        ? `Viaje #${grp.groupNumber} (Registro ${idxInGroup + 1} de ${grp.recordCount}) · ID ${escapeHtml(t.idViaje)} — ${escapeHtml(t.fechaViaje)}`
+        : `Viaje #${grp.groupNumber} · ID ${escapeHtml(t.idViaje)} — ${escapeHtml(t.fechaViaje)}`;
+
+      const tagAlertHtml = tchk.tagDiscrepancy
+        ? `
+          <div class="tag-alert">
+            <strong>⚠ DISCREPANCIA CONTRA VEHÍCULO REGISTRADO EN EL TAG:</strong>
+            El TAG <span class="mono">${escapeHtml(t.tag || "N/D")}</span> está registrado para <strong>${escapeHtml(tchk.regType)}${tchk.regDetail ? ` (${escapeHtml(tchk.regDetail)})` : ""}</strong>,
+            sin embargo TeleVía clasificó y cobró este viaje como <strong>${escapeHtml(t.tipoVehiculo)}</strong>.
           </div>
-          <div class="quote">${escapeHtml(n.text)}</div>
-        </div>
-      `).join("")}
-    `;
+        `
+        : (tchk.tagMatches
+          ? `<div class="tag-ok-box">✓ La clasificación de vehículo cobrada (<strong>${escapeHtml(t.tipoVehiculo)}</strong>) coincide con el tipo de vehículo registrado en el TAG (<strong>${escapeHtml(tchk.regType)}</strong>).</div>`
+          : "");
 
-    const linksHtml = t.linkedIds.length === 0 ? "" : `
-      <h4>IDs Relacionados (Cruce Válido / Bonificaciones / Cobros Dobles, Triples o por Reclamo)</h4>
-      <table>
-        <thead>
-          <tr><th>Tipo de Relación</th><th>ID Relacionado</th><th>Fecha</th><th class="num">Importe</th><th>Nota</th></tr>
-        </thead>
-        <tbody>
-          ${t.linkedIds.map((l) => {
-            const rel = getRelMeta(l.type);
-            return `
-              <tr>
-                <td>${escapeHtml(rel.label)}</td>
-                <td class="mono">${escapeHtml(l.targetId)}</td>
-                <td class="mono">${escapeHtml(l.date || "N/D")}</td>
-                <td class="num">${relSignPrefix(rel.sign)}${formatMoney(l.amount)}</td>
-                <td>${escapeHtml(l.note || "")}</td>
-              </tr>
-            `;
-          }).join("")}
-        </tbody>
-      </table>
-    `;
-
-    const movsHtml = t.movimientos.length === 0 ? "" : `
-      <h4>Movimientos Registrados por TeleVía para este Viaje</h4>
-      <table>
-        <thead>
-          <tr><th>Fecha Concepto</th><th>Fecha Cobro/Abono</th><th>Tipo Movimiento</th><th>Concepto</th><th>Estado</th><th class="num">Importe</th></tr>
-        </thead>
-        <tbody>
-          ${t.movimientos.map((m) => `
+      const buildNeighborRow = (label, item, deltaLabel, isDiscrepancy, isClosest, isManual, isCurrent = false) => {
+        if (!item) {
+          return `
             <tr>
-              <td class="mono">${escapeHtml(m.fechaConcepto)}</td>
-              <td class="mono">${escapeHtml(m.fechaCobradoAbonado)}</td>
-              <td>${escapeHtml(m.tipoMovimiento)}</td>
-              <td>${escapeHtml(m.tipoConcepto)} — ${escapeHtml(m.descripcionConcepto)}</td>
-              <td>${escapeHtml(m.estadoTransaccion)}</td>
-              <td class="num">${formatMoney(m.importeCobrado || m.importe)}</td>
+              <td><strong>${escapeHtml(label)}</strong></td>
+              <td colspan="6" class="muted">No se encontró registro dentro del criterio (${escapeHtml(ctx.ruleLabel)})</td>
             </tr>
-          `).join("")}
-        </tbody>
-      </table>
-    `;
+          `;
+        }
+        const itemEst = item.estacionEntrada === item.estacionSalida
+          ? item.estacionEntrada
+          : `${item.estacionEntrada} -> ${item.estacionSalida}`;
+        const itemNorm = normalizeVehicleType(item.tipoVehiculo);
+        const vsTagDiff = Boolean(regNorm && itemNorm && regNorm !== itemNorm);
+        const vsTagOk = Boolean(regNorm && itemNorm && regNorm === itemNorm);
 
-    return `
-      <section class="trip-section">
-        <h3>${i + 1}. Viaje ID ${escapeHtml(t.idViaje)} — ${escapeHtml(t.fechaViaje)}</h3>
-        <div class="grid-info">
-          <div><strong>Tag:</strong> ${escapeHtml(t.tag)}</div>
-          <div><strong>Fecha Cobro:</strong> ${escapeHtml(t.fechaCobro || "N/D")}</div>
-          <div><strong>Estación:</strong> ${escapeHtml(est)}</div>
-          <div><strong>Vehículo registrado:</strong> ${escapeHtml(t.tipoVehiculo)}</div>
-          <div><strong>Concesionaria:</strong> ${escapeHtml(t.concesionaria || "N/D")}</div>
+        const badges = [];
+        if (isCurrent) {
+          badges.push(`<span class="badge-neutral">Viaje reportado</span>`);
+          if (vsTagDiff) badges.push(`<span class="badge-diff">⚠ DISCREPANCIA VS TAG (${escapeHtml(tchk.regType)})</span>`);
+          else if (vsTagOk) badges.push(`<span class="badge-ok">✓ Igual a TAG</span>`);
+        } else {
+          if (isClosest) badges.push(`<span class="badge-closest">★ Viaje más próximo</span>`);
+          if (isManual) badges.push(`<span class="badge-manual">Referencia manual</span>`);
+          const currVeh = normalizeVehicleType(t.tipoVehiculo);
+          if (isDiscrepancy) {
+            badges.push(`<span class="badge-diff">⚠ DISCREPANCIA VS REPORTADO (${escapeHtml(item.tipoVehiculo)} vs ${escapeHtml(t.tipoVehiculo)})</span>`);
+          } else if (currVeh && itemNorm) {
+            badges.push(`<span class="badge-ok">Coincide con reportado</span>`);
+          }
+          if (vsTagDiff) badges.push(`<span class="badge-diff">⚠ Distinto a TAG (${escapeHtml(tchk.regType)})</span>`);
+          else if (vsTagOk) badges.push(`<span class="badge-ok">✓ Igual a TAG</span>`);
+          if (badges.length === 0) badges.push(`<span class="badge-neutral">Sin tipo para comparar</span>`);
+        }
+
+        const rowCls = isCurrent
+          ? (vsTagDiff ? "row-diff bold" : "row-current")
+          : (isDiscrepancy ? "row-diff" : "");
+
+        return `
+          <tr class="${rowCls}">
+            <td><strong>${escapeHtml(label)}</strong></td>
+            <td class="mono">${escapeHtml(item.idViaje)}</td>
+            <td class="mono">${escapeHtml(item.fechaViaje)}</td>
+            <td class="mono">${isCurrent ? "—" : escapeHtml(deltaLabel || "N/D")}</td>
+            <td>${escapeHtml(itemEst || "N/D")}</td>
+            <td><strong>${escapeHtml(item.tipoVehiculo)}</strong></td>
+            <td><div style="display:flex;flex-wrap:wrap;gap:4px;">${badges.join("")}</div></td>
+          </tr>
+        `;
+      };
+
+      const discrepancyDetails = [];
+      if (ctx.prevDiscrepancy && ctx.prevTrip) {
+        discrepancyDetails.push(`Viaje anterior #${ctx.prevTrip.idViaje} (${ctx.prevTrip.fechaViaje}, ${ctx.prevDeltaLabel}): ${ctx.prevTrip.tipoVehiculo}`);
+      }
+      if (ctx.nextDiscrepancy && ctx.nextTrip) {
+        discrepancyDetails.push(`Viaje posterior #${ctx.nextTrip.idViaje} (${ctx.nextTrip.fechaViaje}, ${ctx.nextDeltaLabel}): ${ctx.nextTrip.tipoVehiculo}`);
+      }
+
+      const discrepancyAlertHtml = ctx.hasDiscrepancy ? `
+        <div class="context-alert">
+          <strong>⚠ DISCREPANCIA EN TIPO DE VEHÍCULO (${escapeHtml(ctx.ruleLabel)}):</strong>
+          El viaje reportado <span class="mono">#${escapeHtml(t.idViaje)}</span> fue cobrado como <strong>${escapeHtml(t.tipoVehiculo)}</strong>, lo cual contradice el tipo de vehículo registrado con el mismo TAG en viajes cercanos (${escapeHtml(discrepancyDetails.join(" | "))}).
         </div>
-        <table class="finance-table">
+      ` : "";
+
+      let contextRowsHtml = "";
+      if (ctx.mode === "nearest_single" && !(ctx.prevTrip && ctx.nextTrip)) {
+        if (ctx.prevTrip) {
+          contextRowsHtml =
+            buildNeighborRow("Viaje Más Próximo (Anterior)", ctx.prevTrip, ctx.prevDeltaLabel, ctx.prevDiscrepancy, true, ctx.prevIsManual, false) +
+            buildNeighborRow("Viaje Reportado (Actual)", t, "", false, false, false, true);
+        } else if (ctx.nextTrip) {
+          contextRowsHtml =
+            buildNeighborRow("Viaje Reportado (Actual)", t, "", false, false, false, true) +
+            buildNeighborRow("Viaje Más Próximo (Posterior)", ctx.nextTrip, ctx.nextDeltaLabel, ctx.nextDiscrepancy, true, ctx.nextIsManual, false);
+        } else {
+          contextRowsHtml =
+            buildNeighborRow("Viaje Reportado (Actual)", t, "", false, false, false, true) +
+            buildNeighborRow("Viaje Más Próximo", null, "", false, false, false, false);
+        }
+      } else {
+        contextRowsHtml =
+          buildNeighborRow("Viaje Anterior", ctx.prevTrip, ctx.prevDeltaLabel, ctx.prevDiscrepancy, ctx.closestSide === "prev", ctx.prevIsManual, false) +
+          buildNeighborRow("Viaje Reportado (Actual)", t, "", false, false, false, true) +
+          buildNeighborRow("Viaje Posterior", ctx.nextTrip, ctx.nextDeltaLabel, ctx.nextDiscrepancy, ctx.closestSide === "next", ctx.nextIsManual, false);
+      }
+
+      const sameDayContextHtml = `
+        <h4>Contexto de Viajes de Referencia — Criterio: ${escapeHtml(ctx.ruleLabel)}</h4>
+        ${discrepancyAlertHtml}
+        <table>
           <thead>
             <tr>
-              <th class="num">Cobrado Inicial</th>
-              <th class="num">Bonificaciones</th>
-              <th class="num">Cobros Extra / Reclamo</th>
-              <th class="num">Neto Real Pagado</th>
-              <th class="num">Debió Cobrar</th>
-              <th class="num">Diferencia a Recuperar</th>
+              <th>Posición</th>
+              <th>ID Viaje</th>
+              <th>Fecha / Hora</th>
+              <th>Diferencia de Tiempo</th>
+              <th>Estación</th>
+              <th>Tipo de Vehículo</th>
+              <th>Validación de Vehículo</th>
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td class="num">${formatMoney(t.cobrado)}</td>
-              <td class="num">${formatMoney(t.bonificacion)}</td>
-              <td class="num">${formatMoney(t.cobroPorReclamo)}</td>
-              <td class="num bold">${formatMoney(t.neto)}</td>
-              <td class="num">${t.expectedAmount !== null ? formatMoney(t.expectedAmount) : "N/D"}</td>
-              <td class="num bold">${t.diferencia !== null ? formatMoney(t.diferencia) : "N/D"}</td>
-            </tr>
+            ${contextRowsHtml}
           </tbody>
         </table>
-        ${claimsHtml}
-        ${notesHtml}
-        ${linksHtml}
-        ${movsHtml}
-      </section>
-    `;
+      `;
+
+      const claimsHtml = t.reclamos.length === 0
+        ? `<p class="muted">Sin aclaraciones registradas en el portal para este viaje.</p>`
+        : t.reclamos.map((c) => `
+          <div class="claim-box">
+            <div class="claim-head">
+              <strong>Reclamo / Aclaración #${escapeHtml(c.idAclaracion || "N/D")}</strong>
+              <span>Estatus: <strong>${escapeHtml(c.estado || "N/D")}</strong> | Dictamen: <strong>${escapeHtml(c.dictamen || "N/D")}</strong></span>
+            </div>
+            <div class="meta-line">
+              Fecha de apertura: <strong>${escapeHtml(c.fechaApertura || "N/D")}</strong> |
+              Fecha de actualización: <strong>${escapeHtml(c.fechaActualizacion || "N/D")}</strong>
+            </div>
+            <div class="text-block">
+              <div class="label">Texto del reclamo presentado por el consumidor:</div>
+              <div class="quote">${escapeHtml(c.textoAclaracion || "Sin texto")}</div>
+            </div>
+            <div class="text-block">
+              <div class="label">Respuesta emitida por TeleVía:</div>
+              <div class="quote">${escapeHtml(c.textoRespuesta || "Sin respuesta registrada")}</div>
+            </div>
+          </div>
+        `).join("");
+
+      const notesHtml = t.profecoNotes.length === 0 ? "" : `
+        <h4>Observaciones y Textos Adicionales del Consumidor</h4>
+        ${t.profecoNotes.map((n, nIdx) => `
+          <div class="note-box">
+            <div class="note-head">
+              <strong>${escapeHtml(n.title || `Observación #${nIdx + 1}`)}</strong>
+              ${n.createdAt ? `<span class="meta-line">${escapeHtml(n.createdAt)}</span>` : ""}
+            </div>
+            <div class="quote">${escapeHtml(n.text)}</div>
+          </div>
+        `).join("")}
+      `;
+
+      const linksHtml = t.linkedIds.length === 0 ? "" : `
+        <h4>IDs Relacionados (Cruce Válido / Bonificaciones / Cobros Dobles, Triples o por Reclamo)</h4>
+        <table>
+          <thead>
+            <tr><th>Tipo de Relación</th><th>ID Relacionado</th><th>Fecha</th><th class="num">Importe</th><th>Nota</th></tr>
+          </thead>
+          <tbody>
+            ${t.linkedIds.map((l) => {
+              const rel = getRelMeta(l.type);
+              return `
+                <tr>
+                  <td>${escapeHtml(rel.label)}</td>
+                  <td class="mono">${escapeHtml(l.targetId)}</td>
+                  <td class="mono">${escapeHtml(l.date || "N/D")}</td>
+                  <td class="num">${relSignPrefix(rel.sign)}${formatMoney(l.amount)}</td>
+                  <td>${escapeHtml(l.note || "")}</td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      `;
+
+      const movsHtml = t.movimientos.length === 0 ? "" : `
+        <h4>Movimientos Registrados por TeleVía para este Viaje</h4>
+        <table>
+          <thead>
+            <tr><th>Fecha Concepto</th><th>Fecha Cobro/Abono</th><th>Tipo Movimiento</th><th>Concepto</th><th>Estado</th><th class="num">Importe</th></tr>
+          </thead>
+          <tbody>
+            ${t.movimientos.map((m) => `
+              <tr>
+                <td class="mono">${escapeHtml(m.fechaConcepto)}</td>
+                <td class="mono">${escapeHtml(m.fechaCobradoAbonado)}</td>
+                <td>${escapeHtml(m.tipoMovimiento)}</td>
+                <td>${escapeHtml(m.tipoConcepto)} — ${escapeHtml(m.descripcionConcepto)}</td>
+                <td>${escapeHtml(m.estadoTransaccion)}</td>
+                <td class="num">${formatMoney(m.importeCobrado || m.importe)}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+
+      return `
+        <section class="trip-section">
+          <h3>${sectionHeading}</h3>
+          <div class="grid-info">
+            <div><strong>Tag:</strong> ${escapeHtml(t.tag)}</div>
+            <div><strong>Vehículo registrado en TAG:</strong> ${escapeHtml(tchk.regType || "N/D")}${tchk.regDetail ? ` (${escapeHtml(tchk.regDetail)})` : ""}</div>
+            <div><strong>Vehículo cobrado por TeleVía:</strong> ${escapeHtml(t.tipoVehiculo)}</div>
+            <div><strong>Fecha Cobro:</strong> ${escapeHtml(t.fechaCobro || "N/D")}</div>
+            <div><strong>Estación:</strong> ${escapeHtml(est)}</div>
+            <div><strong>Concesionaria:</strong> ${escapeHtml(t.concesionaria || "N/D")}</div>
+          </div>
+          ${tagAlertHtml}
+          <table class="finance-table">
+            <thead>
+              <tr>
+                <th class="num">Cobrado Inicial</th>
+                <th class="num">Bonificaciones</th>
+                <th class="num">Cobros Extra / Reclamo</th>
+                <th class="num">Neto Real Pagado</th>
+                <th class="num">Debió Cobrar</th>
+                <th class="num">Diferencia a Recuperar</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="num">${formatMoney(t.cobrado)}</td>
+                <td class="num">${formatMoney(t.bonificacion)}</td>
+                <td class="num">${formatMoney(t.cobroPorReclamo)}</td>
+                <td class="num bold">${formatMoney(t.neto)}</td>
+                <td class="num">${t.expectedAmount !== null ? formatMoney(t.expectedAmount) : "N/D"}</td>
+                <td class="num bold">${t.diferencia !== null ? formatMoney(t.diferencia) : "N/D"}</td>
+              </tr>
+            </tbody>
+          </table>
+          ${sameDayContextHtml}
+          ${claimsHtml}
+          ${notesHtml}
+          ${linksHtml}
+          ${movsHtml}
+        </section>
+      `;
+    }).join("");
+
+    return groupBannerHtml + memberSectionsHtml;
   }).join("");
 
   const eventsHtml = STATE.events.length === 0 ? "" : `
@@ -888,15 +1779,23 @@ async function generateProfecoReport(tripsList) {
     </section>
   `;
 
+  const groupedNote = groupedCount > 0
+    ? ` (${groupedCount} viaje(s) con múltiples registros por abonos/recobros en la misma fecha/hora)`
+    : "";
+
   const bodyHtml = `
     <h1>Reporte Detallado de Reclamación ante PROFECO</h1>
+    <div id="profecoMapContainer"></div>
+
     <div class="header-meta">
       <div><strong>Proveedor:</strong> TeleVía (Operadora de Vías / CONMEX)</div>
       <div><strong>Cuenta TeleVía:</strong> ${escapeHtml(cuentas)}</div>
       <div><strong>Tag(s):</strong> ${escapeHtml(tags)}</div>
+      <div><strong>Vehículo registrado en TAG:</strong> ${escapeHtml(registeredTagsSummary)}</div>
+      <div><strong>Viajes únicos / Registros:</strong> ${totalUniqueTrips} viaje(s) único(s) · ${totalRecords} registro(s)${escapeHtml(groupedNote)}</div>
+      <div><strong>Discrepancias vs TAG:</strong> ${totalTagDiscrepancies} de ${totalRecords} registro(s)</div>
+      <div><strong>Criterio de referencia:</strong> ${escapeHtml(globalRuleLabel)}</div>
       <div><strong>Fecha de emisión:</strong> ${escapeHtml(nowStr)}</div>
-      <div><strong>Viajes incluidos:</strong> ${tripsList.length}</div>
-      <div><strong>Total reclamos incluidos:</strong> ${tripsList.reduce((s, t) => s + t.reclamos.length, 0)}</div>
     </div>
 
     <div class="kpi-grid">
@@ -908,17 +1807,29 @@ async function generateProfecoReport(tripsList) {
       <div class="kpi-box alert"><small>Monto a Recuperar</small><strong>${formatMoney(totRecuperar)}</strong></div>
     </div>
 
-    <h2>1. Resumen Consolidado de Viajes Reclamados</h2>
+    <h2>1. Resumen Consolidado de Viajes Reclamados (${totalUniqueTrips} Viajes Únicos · ${totalRecords} Registros)</h2>
     <table>
       <thead>
         <tr>
-          <th>#</th><th>ID Viaje</th><th>No. Reclamo</th><th>Fecha Viaje</th><th>Estación</th><th>Vehículo</th>
+          <th>Viaje #</th><th>ID Viaje</th><th>No. Reclamo</th><th>Fecha Viaje</th><th>Estación</th><th>Vehículo Cobrado</th>
           <th class="num">Cobrado</th><th class="num">Bonif.</th><th class="num">Extra</th>
           <th class="num">Neto</th><th class="num">Debió Cobrar</th><th class="num">Diferencia</th>
-          <th>Estatus</th><th>Notas / Observaciones</th>
+          <th>Estatus</th><th>Viajes de Referencia (${escapeHtml(globalRuleLabel)})</th><th>Notas / Observaciones</th>
         </tr>
       </thead>
       <tbody>${summaryRows}</tbody>
+      <tfoot>
+        <tr class="summary-footer-row">
+          <td colspan="6">TOTAL CONSOLIDADO: ${totalUniqueTrips} Viaje(s) Único(s) (${totalRecords} registro(s))</td>
+          <td class="num">${formatMoney(totCobrado)}</td>
+          <td class="num">${formatMoney(totBonif)}</td>
+          <td class="num">${formatMoney(totExtra)}</td>
+          <td class="num">${formatMoney(totNeto)}</td>
+          <td class="num">${formatMoney(totDebio)}</td>
+          <td class="num">${formatMoney(totRecuperar)}</td>
+          <td colspan="3"></td>
+        </tr>
+      </tfoot>
     </table>
 
     <h2>2. Expediente Detallado por Viaje y Reclamo</h2>
@@ -930,6 +1841,7 @@ async function generateProfecoReport(tripsList) {
   await chrome.storage.local.set({
     televiaProfecoReport: {
       bodyHtml,
+      stations,
       filename: `reporte_profeco_televia_${isoDate(new Date())}.html`
     }
   });
@@ -1021,6 +1933,7 @@ function updateKPIs() {
   setText("countOtherMov", STATE.otherMovements.length);
   setText("countEvents", STATE.events.length);
   updateSelectedBadge();
+  updateTagVehicleBadge();
 }
 
 function statusPill(estado, dictamen) {
@@ -1079,6 +1992,13 @@ function renderTripsTable(onlyWithClaims) {
             ? "var(--muted)"
             : (t.diferencia > 0.009 ? "var(--red)" : "var(--green)");
 
+          const regCfg = getRegisteredVehicleForTag(t.tag);
+          const regNorm = regCfg ? normalizeVehicleType(regCfg.vehicleType) : "";
+          const currNorm = normalizeVehicleType(t.tipoVehiculo);
+          const hasTagDiff = Boolean(regNorm && currNorm && regNorm !== currNorm);
+          const mRefs = t.manualRefs || { prevId: "", nextId: "", nearestId: "" };
+          const hasManualRef = Boolean(mRefs.prevId || mRefs.nextId || mRefs.nearestId);
+
           return `
             <tr class="trip-row ${t.reclamos.length ? "has-claim" : ""}" data-id="${escapeHtml(t.idViaje)}">
               <td class="js-chk-cell"><input type="checkbox" class="js-row-chk" data-id="${escapeHtml(t.idViaje)}" ${isChecked ? "checked" : ""} /></td>
@@ -1087,10 +2007,11 @@ function renderTripsTable(onlyWithClaims) {
                 ${escapeHtml(t.idViaje)}
                 ${t.linkedIds.length ? ` <span class="pill pill-cyan">+${t.linkedIds.length}</span>` : ""}
                 ${t.profecoNotes.length ? ` <span class="pill pill-green" title="Textos asociados para PROFECO">📝 ${t.profecoNotes.length}</span>` : ""}
+                ${hasManualRef ? ` <span class="pill pill-amber" title="Viaje de referencia manual fijado">★ Ref</span>` : ""}
                 ${t.minuteMatches.length ? ` <span class="pill pill-amber" title="Coincidencias detectadas en el mismo minuto">⏱ +${t.minuteMatches.length}</span>` : ""}
               </td>
               <td class="mono">${escapeHtml(t.fechaViaje)}</td>
-              <td>${escapeHtml(t.tipoVehiculo)}</td>
+              <td>${escapeHtml(t.tipoVehiculo)}${hasTagDiff ? ` <span class="pill pill-red" title="Distinto al vehículo registrado en el TAG (${escapeHtml(regCfg.vehicleType)})">≠ TAG</span>` : ""}</td>
               <td>${escapeHtml(estacion)}</td>
               <td class="num">${formatMoney(t.cobrado)}</td>
               <td class="num" style="color:${t.bonificacion > 0 ? "var(--green)" : "var(--muted)"}">${formatMoney(t.bonificacion)}</td>
@@ -1179,6 +2100,20 @@ function renderTripsTable(onlyWithClaims) {
                         }).join("")}
                       </div>
                     ` : `<div style="color:var(--muted);font-size:11px;font-family:var(--mono);">Sin IDs relacionados manualmente.</div>`}
+
+                    <div class="manual-ref-box">
+                      <h5>★ Viaje de Referencia / Más Próximo Manual (opcional — anula búsqueda automática para este viaje)</h5>
+                      <div class="audit-form-row">
+                        <label>Más próximo:</label>
+                        <input type="text" list="allTripsDatalist" class="audit-input med js-ref-nearest" value="${escapeHtml(mRefs.nearestId)}" placeholder="ID viaje más próximo" />
+                        <label>Antes:</label>
+                        <input type="text" list="allTripsDatalist" class="audit-input med js-ref-prev" value="${escapeHtml(mRefs.prevId)}" placeholder="ID viaje anterior" />
+                        <label>Después:</label>
+                        <input type="text" list="allTripsDatalist" class="audit-input med js-ref-next" value="${escapeHtml(mRefs.nextId)}" placeholder="ID viaje posterior" />
+                        <button type="button" class="btn primary sm js-save-refs">Guardar refs</button>
+                        ${hasManualRef ? `<button type="button" class="btn danger js-clear-refs">Limpiar</button>` : ""}
+                      </div>
+                    </div>
 
                     <div class="notes-box">
                       <h5>📝 Textos / Observaciones para el Reporte PROFECO</h5>
@@ -1324,9 +2259,14 @@ function renderTripsTable(onlyWithClaims) {
     const noteTitleInput = panel.querySelector(".js-note-title");
     const noteTextInput = panel.querySelector(".js-note-text");
     const addNoteBtn = panel.querySelector(".js-add-note");
+    const refNearestInput = panel.querySelector(".js-ref-nearest");
+    const refPrevInput = panel.querySelector(".js-ref-prev");
+    const refNextInput = panel.querySelector(".js-ref-next");
+    const saveRefsBtn = panel.querySelector(".js-save-refs");
+    const clearRefsBtn = panel.querySelector(".js-clear-refs");
 
     profecoSingleBtn.addEventListener("click", () => {
-      if (tripObj) generateProfecoReport([tripObj]);
+      if (tripObj) openProfecoConfigModal([tripObj], false);
     });
 
     panel.querySelectorAll(".js-link-match").forEach((btn) => {
@@ -1418,6 +2358,34 @@ function renderTripsTable(onlyWithClaims) {
         renderAll();
       });
     });
+
+    if (saveRefsBtn) {
+      saveRefsBtn.addEventListener("click", async () => {
+        const entry = ensureAuditEntry(tripId);
+        entry.manualRefs = {
+          nearestId: refNearestInput ? refNearestInput.value.trim() : "",
+          prevId: refPrevInput ? refPrevInput.value.trim() : "",
+          nextId: refNextInput ? refNextInput.value.trim() : ""
+        };
+        STATE.openAccordions.add(tripId);
+        await Promise.all([saveAudits(), saveUiState()]);
+        correlateData();
+        renderAll();
+      });
+    }
+
+    if (clearRefsBtn) {
+      clearRefsBtn.addEventListener("click", async () => {
+        if (STATE.audits[tripId]) {
+          STATE.audits[tripId].manualRefs = { prevId: "", nextId: "", nearestId: "" };
+          await saveAudits();
+        }
+        STATE.openAccordions.add(tripId);
+        await saveUiState();
+        correlateData();
+        renderAll();
+      });
+    }
 
     addNoteBtn.addEventListener("click", async () => {
       const text = noteTextInput.value.trim();
@@ -1548,7 +2516,7 @@ function downloadFile(filename, content, mime) {
 
 function exportCsv() {
   const headers = [
-    "ID Viaje", "Tag", "Fecha Viaje", "Tipo Vehiculo", "Estacion Entrada", "Estacion Salida",
+    "ID Viaje", "Tag", "Vehiculo Registrado TAG", "Fecha Viaje", "Tipo Vehiculo Cobrado", "Estacion Entrada", "Estacion Salida",
     "Cobrado", "Bonificacion", "Cobro Extra / Reclamo", "Neto Pagado",
     "Debio Cobrar", "Diferencia", "IDs Relacionados", "Observaciones PROFECO",
     "ID Aclaracion", "Status Reclamo", "Dictamen", "Texto Reclamo", "Respuesta Televia"
@@ -1559,6 +2527,7 @@ function exportCsv() {
 
   for (const t of STATE.mergedTrips) {
     const c = t.reclamos[0] || {};
+    const reg = getRegisteredVehicleForTag(t.tag);
     const relStr = t.linkedIds
       .map((l) => `${getRelMeta(l.type).label}: ${l.targetId} ($${parseMoney(l.amount).toFixed(2)})`)
       .join(" | ");
@@ -1567,7 +2536,7 @@ function exportCsv() {
       .join(" | ");
 
     lines.push([
-      t.idViaje, t.tag, t.fechaViaje, t.tipoVehiculo, t.estacionEntrada, t.estacionSalida,
+      t.idViaje, t.tag, reg ? reg.vehicleType : "", t.fechaViaje, t.tipoVehiculo, t.estacionEntrada, t.estacionSalida,
       t.cobrado.toFixed(2), t.bonificacion.toFixed(2), t.cobroPorReclamo.toFixed(2), t.neto.toFixed(2),
       t.expectedAmount !== null ? t.expectedAmount.toFixed(2) : "",
       t.diferencia !== null ? t.diferencia.toFixed(2) : "",
@@ -1584,6 +2553,8 @@ function exportJson() {
     JSON.stringify({
       exportedAt: new Date().toISOString(),
       tags: STATE.tags,
+      tagVehicleConfig: STATE.tagVehicleConfig,
+      neighborConfig: STATE.neighborConfig,
       selectedTrips: Array.from(STATE.selectedTrips),
       audits: STATE.audits,
       trips: STATE.mergedTrips,
@@ -1603,9 +2574,22 @@ document.addEventListener("DOMContentLoaded", async () => {
   const btnJson = document.getElementById("btnExportJson");
   const btnProfeco = document.getElementById("btnProfeco");
   const btnExpandAll = document.getElementById("btnExpandAll");
+  const tagVehicleBadge = document.getElementById("tagVehicleBadge");
+  const neighborRuleBadge = document.getElementById("neighborRuleBadge");
   const searchEl = document.getElementById("searchInput");
   const vehEl = document.getElementById("filterVehicle");
   const statEl = document.getElementById("filterClaimStatus");
+
+  const profecoModal = document.getElementById("profecoConfigModal");
+  const btnCloseProfecoModal = document.getElementById("btnCloseProfecoModal");
+  const btnCancelProfecoModal = document.getElementById("btnCancelProfecoModal");
+  const btnSaveOnlyProfecoModal = document.getElementById("btnSaveOnlyProfecoModal");
+  const btnConfirmProfecoModal = document.getElementById("btnConfirmProfecoModal");
+  const modeSel = document.getElementById("profecoNeighborMode");
+
+  const infoModal = document.getElementById("infoModal");
+  const btnCloseInfoModal = document.getElementById("btnCloseInfoModal");
+  const btnOkInfoModal = document.getElementById("btnOkInfoModal");
 
   if (btnSync) btnSync.addEventListener("click", syncAllData);
   if (btnCsv) btnCsv.addEventListener("click", exportCsv);
@@ -1614,9 +2598,58 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (btnProfeco) {
     btnProfeco.addEventListener("click", () => {
       const selected = STATE.mergedTrips.filter((t) => STATE.selectedTrips.has(t.idViaje));
-      generateProfecoReport(selected);
+      openProfecoConfigModal(selected, false);
     });
   }
+
+  if (tagVehicleBadge) {
+    tagVehicleBadge.addEventListener("click", () => {
+      openProfecoConfigModal(STATE.mergedTrips, true);
+    });
+  }
+  if (neighborRuleBadge) {
+    neighborRuleBadge.addEventListener("click", () => {
+      openProfecoConfigModal(STATE.mergedTrips, true);
+    });
+  }
+  if (modeSel) {
+    modeSel.addEventListener("change", syncNeighborModalVisibility);
+  }
+
+  if (btnCloseProfecoModal) btnCloseProfecoModal.addEventListener("click", closeProfecoConfigModal);
+  if (btnCancelProfecoModal) btnCancelProfecoModal.addEventListener("click", closeProfecoConfigModal);
+  if (btnSaveOnlyProfecoModal) {
+    btnSaveOnlyProfecoModal.addEventListener("click", async () => {
+      await submitProfecoConfigModal(false);
+      renderAll();
+    });
+  }
+  if (btnConfirmProfecoModal) {
+    btnConfirmProfecoModal.addEventListener("click", async () => {
+      await submitProfecoConfigModal(true);
+      renderAll();
+    });
+  }
+  if (profecoModal) {
+    profecoModal.addEventListener("click", (e) => {
+      if (e.target === profecoModal) closeProfecoConfigModal();
+    });
+  }
+
+  if (btnCloseInfoModal) btnCloseInfoModal.addEventListener("click", closeInfoModal);
+  if (btnOkInfoModal) btnOkInfoModal.addEventListener("click", closeInfoModal);
+  if (infoModal) {
+    infoModal.addEventListener("click", (e) => {
+      if (e.target === infoModal) closeInfoModal();
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeProfecoConfigModal();
+      closeInfoModal();
+    }
+  });
 
   if (btnExpandAll) {
     btnExpandAll.addEventListener("click", () => {
@@ -1660,10 +2693,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
-  const stored = await chrome.storage.local.get(["televiaCache", "televiaAudits", "televiaUiState"]);
+  const stored = await chrome.storage.local.get([
+    "televiaCache",
+    "televiaAudits",
+    "televiaUiState",
+    "televiaTagConfig",
+    "televiaNeighborConfig"
+  ]);
 
   if (stored && stored.televiaAudits) {
     STATE.audits = stored.televiaAudits;
+  }
+
+  if (stored && stored.televiaTagConfig) {
+    STATE.tagVehicleConfig = stored.televiaTagConfig;
+  }
+
+  if (stored && stored.televiaNeighborConfig) {
+    const nc = stored.televiaNeighborConfig;
+    STATE.neighborConfig = {
+      mode: nc.mode || "same_day",
+      value: Number.isFinite(Number(nc.value)) && Number(nc.value) >= 1 ? Number(nc.value) : 24,
+      unit: nc.unit || "hours"
+    };
   }
 
   if (stored && stored.televiaUiState) {
@@ -1693,6 +2745,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (searchEl) searchEl.value = STATE.filters.search;
     }
   }
+
+  updateTagVehicleBadge();
 
   if (stored && stored.televiaCache) {
     const c = stored.televiaCache;

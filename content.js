@@ -2,14 +2,13 @@
   if (window.__TELEVIA_AUDITOR_LOADED__) return;
   window.__TELEVIA_AUDITOR_LOADED__ = true;
 
-  // ... resto de tu content.js sin cambios ...
   function extractCsrfFromHtml(html) {
     const doc = new DOMParser().parseFromString(html, "text/html");
     const input = doc.querySelector('input[name="CSRFToken"]');
-    if (input?.value) return input.value;
+    if (input && input.value) return input.value;
 
     const meta = doc.querySelector('meta[name="_csrf"], meta[name="csrf-token"]');
-    if (meta?.content) return meta.content;
+    if (meta && meta.content) return meta.content;
 
     const match = html.match(/CSRFToken["']?\s*[:=]\s*["']([A-Za-z0-9_\-]+)["']/);
     return match ? match[1] : null;
@@ -37,7 +36,7 @@
   }
 
   async function fetchPageMeta(path) {
-    const resp = await fetch(`https://online.televia.com.mx${path}`, {
+    const resp = await fetch("https://online.televia.com.mx" + path, {
       method: "GET",
       credentials: "include"
     });
@@ -117,7 +116,7 @@
           let data = null;
           try {
             data = JSON.parse(text);
-          } catch {
+          } catch (_e) {
             sendResponse({ ok: false, status: resp.status, error: "Respuesta no JSON", raw: text.slice(0, 200) });
             return;
           }
